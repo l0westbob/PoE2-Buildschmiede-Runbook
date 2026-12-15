@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from concurrent.futures import Future
 from queue import Empty, SimpleQueue
+import sys
 from time import monotonic
 
 
@@ -96,6 +97,10 @@ KEY_ALIASES.update({f"NUM{digit}": 0x60 + digit for digit in range(10)})
 MODIFIER_KEYSYMS = {"Control_L": "ctrl", "Control_R": "ctrl", "Shift_L": "shift", "Shift_R": "shift",
                     "Alt_L": "alt", "Alt_R": "alt", "Meta_L": "alt", "Meta_R": "alt",
                     "Win_L": "win", "Win_R": "win", "Super_L": "win", "Super_R": "win"}
+if sys.platform == "darwin":
+    # Tk on macOS reports Command as Meta, which takes the Win key's part here, and Fn as Super, which is no modifier.
+    MODIFIER_KEYSYMS.update({"Meta_L": "win", "Meta_R": "win"})
+    del MODIFIER_KEYSYMS["Super_L"], MODIFIER_KEYSYMS["Super_R"]
 MODIFIER_NAMES = {"ctrl": ("Strg", "Ctrl"), "alt": ("Alt", "Alt"), "shift": ("Umschalt", "Shift"),
                   "win": ("Win", "Win")}
 KEYSYM_NAMES = {

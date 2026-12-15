@@ -43,6 +43,10 @@ Für das portable Windows-ZIP gelten die folgenden Schritte.
 
 Entpacke das Linux-Archiv und führe **Buildschmiede-Runbook-starten.sh** aus, im Terminal mit `sh Buildschmiede-Runbook-starten.sh`. Voraussetzungen, Hinweise zu Wayland und Skalierung sowie die Unterschiede zu Windows stehen in der **LIES MICH.txt** des Linux-Pakets. Die folgenden Abschnitte gelten für beide Systeme, Pfade wie `app\userdata` schreiben sich unter Linux `app/userdata`.
 
+## Start unter macOS (Vorschau)
+
+Doppelklicke **Buildschmiede-Runbook-starten.command** oder führe im Terminal `sh Buildschmiede-Runbook-starten.command` aus. Voraussetzungen, Hinweise zu den Funktionstasten und die Unterschiede zu Windows stehen in der **LIES MICH.txt** im Ordner `Mac`.
+
 Die Gebietserkennung sucht zuerst nach dem Spiel-Log in den Steam-Bibliotheken und üblichen Standalone-Installationsordnern. Wenn die Suche scheitert, wähle im Runbook unter **Optionen → Client.txt wählen** die Datei im Unterordner `logs` deiner PoE2-Installation. Sobald du das nächste Gebiet betrittst, übernimmt das Runbook den Namen aus der Logdatei. Die automatische Build-Phase nutzt die im Guide gespeicherte Charakterstufe. Unter **Build** kannst du die Phase jederzeit direkt wählen.
 
 ## Im Spiel bedienen

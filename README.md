@@ -21,7 +21,7 @@ Die fertigen Pakete und ihre SHA-256-Prüfsummen findest du unter [**Releases**]
 
 Der Windows-Client lief auf unserem Testsystem bisher stabil. Eine frühere R18-Version lief unter CachyOS. Für die aktuelle Linux-Beta stehen breitere Tests zu Stabilität und Funktionsumfang noch aus.
 
-[Windows-Kurzanleitung](Windows/LIES%20MICH.txt) · [Linux-Kurzanleitung](Linux/LIES%20MICH.txt)
+[Windows-Kurzanleitung](Windows/LIES%20MICH.txt) · [Linux-Kurzanleitung](Linux/LIES%20MICH.txt) · [macOS-Kurzanleitung](Mac/LIES%20MICH.txt)
 
 ## Bedienung
 
@@ -37,10 +37,11 @@ Fehlt dir eine Einstellung oder läuft unter Linux etwas anders als erwartet? Be
 
 ## Aus dem Repository starten
 
-`app/` enthält das Programm und die gemeinsamen Daten. Die Starter in `Windows/` und `Linux/` finden diesen Ordner automatisch.
+`app/` enthält das Programm und die gemeinsamen Daten. Die Starter in `Windows/`, `Linux/` und `Mac/` finden diesen Ordner automatisch.
 
 - **Windows** – `Windows\Buildschmiede Runbook starten.cmd`
 - **Linux** – `sh Linux/Buildschmiede-Runbook-starten.sh`
+- **macOS (Vorschau)** – `sh Mac/Buildschmiede-Runbook-starten.command`, mit Python 3.10+ und Tkinter
 
 Einstellungen und Fortschritt liegen lokal in `app/userdata/`. Dieser Ordner wird nicht versioniert.
 

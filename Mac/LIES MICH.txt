@@ -1,0 +1,69 @@
+Buildschmiede Runbook für macOS
+Kampagne, Bosse, Builds & Atlas · Stand v.1.2
+
+VORSCHAU: Die macOS-Fassung ist noch nicht im Spiel abgenommen.
+Rückmeldungen über „Feedback geben“ in den Optionen helfen sehr.
+
+SCHNELLSTART
+
+1. Den Runbook-Ordner mit „app“ und diesem Starter in den Benutzerordner
+   legen, nicht auf einen USB-Stick oder ein Netzlaufwerk.
+2. „Buildschmiede-Runbook-starten.command“ doppelklicken. Blockiert macOS
+   die Datei beim ersten Mal, per Rechtsklick → „Öffnen“ starten.
+   Im Terminal funktioniert es immer:
+     sh Buildschmiede-Runbook-starten.command
+   Das Runbook läuft danach selbstständig weiter, das Terminal-Fenster
+   kann geschlossen werden.
+3. Path of Exile 2 über Steam starten und ein Gebiet betreten.
+
+Startet das Runbook nicht, zeigt der Starter den Grund an. Details stehen
+in app/userdata/start.log und app/userdata/overlay_fehler.txt.
+
+Voraussetzung ist Python 3.10 oder neuer mit Tkinter:
+  python.org:  Installer von https://www.python.org/downloads/macos/
+  Homebrew:    brew install python python-tk
+Das mit macOS gelieferte Python unter /usr/bin ist zu alt.
+Getestet mit Python 3.15 und Tk 9.0 auf einem Mac mit Apple-Chip.
+
+Die Spielansicht lässt sich mit einem festen Faktor vergrößern:
+  POE2_SCALE=1.25 sh Buildschmiede-Runbook-starten.command
+
+HOTKEYS
+
+F8 blendet das Runbook ein oder aus, F9 wechselt zwischen Spielmodus und
+Bearbeiten, F10 beendet das Runbook, Strg+Umschalt+F9 holt die Bedienung
+zurück. F6 startet, pausiert und setzt den Speedrun-Timer fort. F7 setzt
+den Lauf zurück. F4 steuert die Boss-Zeit.
+
+Auf Mac-Tastaturen liegen auf F1 bis F12 Helligkeit und Lautstärke. Halte
+dazu Fn gedrückt oder schalte unter Systemeinstellungen → Tastatur →
+Tastaturkurzbefehle → Funktionstasten die Standard-Funktionstasten ein.
+Unter Optionen → Tastenkürzel steht Strg für Control, Alt für Option und
+Win für Command. Belegt macOS oder ein anderes Programm eine Taste, wähle
+dort eine andere.
+
+Die Hotkeys brauchen keine Freigabe unter Datenschutz & Sicherheit.
+
+UNTERSCHIEDE ZU WINDOWS
+
+• Der Hintergrund der Spielansicht ist deckend. Der Regler „Transparenz“
+  macht die ganze Spielansicht durchscheinend.
+• Im Spielmodus (F9) sind Reiter, Boss-Links und Schaltflächen anklickbar,
+  Klicks auf Text und freie Flächen gehen an PoE2.
+• Scrollen mit dem Mausrad funktioniert im Bearbeitungsmodus (F9).
+• „Item prüfen“ nimmt das Item aus der Zwischenablage: vorher im Spiel
+  kopieren. Das Kürzel für /hideout und die Erkennung von Spielfenstern
+  und Bosskämpfen gibt es unter macOS noch nicht.
+• Das Runbook erscheint im Dock. Ein Klick auf sein Symbol holt die
+  Bedienung zurück, Cmd+Q beendet es wie F10.
+
+HILFE
+
+• Gebiet wird nicht erkannt: In Optionen „Client.txt wählen“ anklicken.
+  Die Datei liegt im Ordner „logs“ der PoE2-Installation.
+• Das Runbook liegt nicht über dem Spiel: In PoE2 „Fenster“ oder
+  „Randloses Fenster“ einstellen.
+• OBS-Browserquelle: http://127.0.0.1:8765/race-overlay.html
+• Diagnose: app/userdata/overlay_fehler.txt
+
+Im Ordner „app“ liegen Programm, Daten und die ausführliche Anleitung.

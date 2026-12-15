@@ -464,6 +464,8 @@ def _steam_paths():
         program_files = os.environ.get("ProgramFiles(x86)")
         if program_files:
             paths.append(Path(program_files) / "Steam")
+    elif sys.platform == "darwin":
+        paths.append(Path.home() / "Library" / "Application Support" / "Steam")
     else:
         home = Path.home()
         paths.extend([

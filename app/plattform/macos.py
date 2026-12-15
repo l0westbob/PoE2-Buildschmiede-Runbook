@@ -1,0 +1,987 @@
+"""AppKit integration of the HUD for macOS.
+
+Tk draws through Aqua, so every Tk toplevel is an NSWindow. This backend reaches AppKit and Carbon through
+ctypes and the Objective-C runtime, like the Linux backend reaches Xlib: nothing beyond Python is needed.
+
+What this backend provides:
+- click-through: NSWindow.ignoresMouseEvents, switched while the pointer moves on and off the guide's buttons,
+- global hotkeys: Carbon RegisterEventHotKey, which needs no accessibility permission,
+- monitor and work area: NSScreen,
+- single instance: a lock file with handover to a newer build, like on Linux.
+
+Without a colour key the HUD keeps an opaque background; the guide's transparency slider maps to the
+window opacity.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import ctypes as c
+import errno
+import fcntl
+from functools import lru_cache
+import logging
+import os
+from pathlib import Path
+import platform
+import signal
+import subprocess
+import tempfile
+import time
+import tkinter
+from tkinter import TclError
+
+from plattform import (CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_PIXELS, clipboard_image_files,
+                        clipboard_image_png)
+from poe2_hotkeys import HotkeyRegistrationError, KEYPAD_ENTER, SYMBOL_KEY
+from poe2_overlay_version import BUILD, BUILD_LABEL, running_guide_build
+
+FRAMEWORKS = "/System/Library/Frameworks/{0}.framework/{0}"
+QUIT_ACTION = 3  # HUD_HOTKEYS id of "Overlay beenden"
+POLL_MS = 30  # how often the pointer is compared with the guide's buttons
+FOCUS_RETURN_DELAY = .15  # seconds a clicked button gets before the game has the keyboard again
+# kCGUtilityWindowLevel: where Tk itself keeps "-topmost" windows that have a title bar.
+OVERLAY_LEVEL = 19
+TITLED = 1  # NSWindowStyleMaskTitled
+PNG_FILE_TYPE = 4  # NSBitmapImageFileTypePNG
+FONT_SCOPE_PROCESS = 1  # kCTFontManagerScopeProcess
+TEXT_INPUT_CLASSES = {"Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox"}
+
+# Carbon modifier masks and the levels of a keyboard layout that are searched for a symbol.
+COMMAND_KEY, SHIFT_KEY, OPTION_KEY, CONTROL_KEY = 0x0100, 0x0200, 0x0800, 0x1000
+MODIFIERS = {1: OPTION_KEY, 2: CONTROL_KEY, 4: SHIFT_KEY, 8: COMMAND_KEY}  # Alt, Ctrl, Shift, Win in poe2_hotkeys
+LAYOUT_LEVELS = (0, SHIFT_KEY, OPTION_KEY, SHIFT_KEY | OPTION_KEY)
+KEY_ACTION_DISPLAY = 3  # kUCKeyActionDisplay
+NO_DEAD_KEYS = 1  # kUCKeyTranslateNoDeadKeysMask
+
+# macOS virtual key codes (Events.h) for the Win32 virtual-key codes poe2_hotkeys produces.
+FUNCTION_KEYS = (0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F,
+                 0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A)  # F1-F20
+KEYPAD_DIGITS = (0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5B, 0x5C)
+NAMED_KEYS = {
+    0x08: 0x33, 0x09: 0x30, 0x0C: 0x47, 0x0D: 0x24, 0x1B: 0x35, 0x20: 0x31, 0x21: 0x74, 0x22: 0x79,
+    0x23: 0x77, 0x24: 0x73, 0x25: 0x7B, 0x26: 0x7E, 0x27: 0x7C, 0x28: 0x7D, 0x2D: 0x72, 0x2E: 0x75,
+    0x6A: 0x43, 0x6B: 0x45, 0x6D: 0x4E, 0x6E: 0x41, 0x6F: 0x4B, KEYPAD_ENTER: 0x4C,
+}
+# The keypad repeats digits and operators: a symbol is looked up on the main block only.
+KEYPAD_CODES = {0x41, 0x43, 0x45, 0x47, 0x4B, 0x4C, 0x4E, 0x51, *KEYPAD_DIGITS}
+# Positions on a US keyboard, used when the active layout has no Latin letter or digit.
+ANSI_KEYS = {
+    "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06, "x": 0x07, "c": 0x08,
+    "v": 0x09, "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E, "r": 0x0F, "y": 0x10, "t": 0x11, "1": 0x12,
+    "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17, "9": 0x19, "7": 0x1A, "8": 0x1C, "0": 0x1D,
+    "o": 0x1F, "u": 0x20, "i": 0x22, "p": 0x23, "l": 0x25, "j": 0x26, "k": 0x28, "n": 0x2D, "m": 0x2E,
+}
+
+
+def carbon_modifiers(flags):
+    mask = 0
+    for flag, carbon_mask in MODIFIERS.items():
+        if flags & flag:
+            mask |= carbon_mask
+    return mask
+
+
+def mac_keycode(virtual_key, layout):
+    """(key code, Carbon modifiers of its layout level) for a Win32 virtual-key code, or None.
+
+    layout: {character: (key code, level modifiers)} of the active keyboard, see keyboard_layout().
+    """
+    if 0x70 <= virtual_key < 0x70 + len(FUNCTION_KEYS):
+        return FUNCTION_KEYS[virtual_key - 0x70], 0
+    if 0x60 <= virtual_key <= 0x69:
+        return KEYPAD_DIGITS[virtual_key - 0x60], 0
+    if virtual_key in NAMED_KEYS:
+        return NAMED_KEYS[virtual_key], 0
+    if 0x30 <= virtual_key <= 0x39 or 0x41 <= virtual_key <= 0x5A:
+        # The key that types the letter or digit, wherever the layout puts it (Z and Y on QWERTZ).
+        character = chr(virtual_key).lower()
+        return (layout[character][0] if character in layout else ANSI_KEYS[character]), 0
+    if virtual_key >= SYMBOL_KEY:
+        return layout.get(chr(virtual_key - SYMBOL_KEY))
+    return None
+
+
+def mac_hotkey(flags, virtual_key, layout):
+    """(key code, Carbon modifiers) of a poe2_hotkeys binding, None if this keyboard has no such key."""
+    key = mac_keycode(virtual_key, layout)
+    return None if key is None else (key[0], carbon_modifiers(flags) | key[1])
+
+
+def overlap(a, b):
+    return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def monitor_index(monitors, *, rect=None, point=None):
+    """Index of the monitor (left, top, right, bottom) that holds the point or overlaps the rectangle most."""
+    if not monitors:
+        return None
+    if point is not None:
+        x, y = point
+        for index, monitor in enumerate(monitors):
+            if monitor[0] <= x < monitor[2] and monitor[1] <= y < monitor[3]:
+                return index
+        rect = (x, y, x + 1, y + 1)
+    if rect is None:
+        return 0
+    best = max(range(len(monitors)), key=lambda index: overlap(monitors[index], rect))
+    if overlap(monitors[best], rect):
+        return best
+    # Off-screen: take the closest monitor.
+    cx, cy = (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2
+    return min(range(len(monitors)), key=lambda index: (
+        max(monitors[index][0] - cx, 0, cx - monitors[index][2]) ** 2
+        + max(monitors[index][1] - cy, 0, cy - monitors[index][3]) ** 2))
+
+
+def flipped(x, y, width, height, main_height):
+    """(left, top, right, bottom) in Tk's coordinates for an AppKit rectangle, whose y axis points up."""
+    left, top = round(x), round(main_height - y - height)
+    return left, top, left + round(width), top + round(height)
+
+
+def inside(point, origin, rectangles):
+    x, y = point[0] - origin[0], point[1] - origin[1]
+    return any(left <= x < right and top <= y < bottom for left, top, right, bottom in rectangles)
+
+
+def listening_ports(lsof_output):
+    """Ports from `lsof -Fn` lines such as "n127.0.0.1:8765"."""
+    ports = []
+    for line in lsof_output.splitlines():
+        port = line.rpartition(":")[2]
+        if line.startswith("n") and port.isdigit():
+            ports.append(int(port))
+    return ports
+
+
+# Objective-C runtime ---------------------------------------------------------------------
+
+class NSPoint(c.Structure):
+    _fields_ = [("x", c.c_double), ("y", c.c_double)]
+
+
+class NSRect(c.Structure):
+    _fields_ = [("x", c.c_double), ("y", c.c_double), ("width", c.c_double), ("height", c.c_double)]
+
+
+class EventHotKeyID(c.Structure):
+    _fields_ = [("signature", c.c_uint32), ("id", c.c_uint32)]
+
+
+class EventTypeSpec(c.Structure):
+    _fields_ = [("event_class", c.c_uint32), ("event_kind", c.c_uint32)]
+
+
+EVENT_HANDLER = c.CFUNCTYPE(c.c_int32, c.c_void_p, c.c_void_p, c.c_void_p)
+
+
+def _bind(library, name, result, *args):
+    function = getattr(library, name)
+    function.restype = result
+    function.argtypes = args
+    return function
+
+
+def _four_chars(text):
+    return int.from_bytes(text.encode("ascii"), "big")
+
+
+@lru_cache(maxsize=None)
+def _framework(name):
+    return c.CDLL(FRAMEWORKS.format(name))
+
+
+@lru_cache(maxsize=None)
+def _runtime():
+    runtime = c.CDLL("/usr/lib/libobjc.A.dylib")
+    _framework("AppKit")  # registers the AppKit classes with the runtime
+    _bind(runtime, "objc_getClass", c.c_void_p, c.c_char_p)
+    _bind(runtime, "sel_registerName", c.c_void_p, c.c_char_p)
+    return runtime
+
+
+@lru_cache(maxsize=None)
+def _class(name):
+    return _runtime().objc_getClass(name.encode())
+
+
+@lru_cache(maxsize=None)
+def _selector(name):
+    return _runtime().sel_registerName(name.encode())
+
+
+@lru_cache(maxsize=None)
+def _message(result, arguments):
+    # On Intel a structure of more than two words comes back through objc_msgSend_stret.
+    large = isinstance(result, type) and issubclass(result, c.Structure) and c.sizeof(result) > 16
+    name = "objc_msgSend_stret" if large and platform.machine() == "x86_64" else "objc_msgSend"
+    return c.CFUNCTYPE(result, c.c_void_p, c.c_void_p, *arguments)((name, _runtime()))
+
+
+def send(receiver, selector, *values, result=c.c_void_p, arguments=()):
+    """[receiver selector]; the C types of result and arguments must be given, as the call is variadic."""
+    return _message(result, tuple(arguments))(receiver, _selector(selector), *values)
+
+
+def _string(text):
+    return send(_class("NSString"), "stringWithUTF8String:", text.encode(), arguments=(c.c_char_p,))
+
+
+def _text(string):
+    raw = send(string, "UTF8String", result=c.c_char_p) if string else None
+    return raw.decode("utf-8", "replace") if raw else ""
+
+
+def _application():
+    return send(_class("NSApplication"), "sharedApplication")
+
+
+@contextmanager
+def _pool():
+    """Release the temporary Objective-C objects of a block instead of leaving them to Tk's event loop."""
+    pool = send(send(_class("NSAutoreleasePool"), "alloc"), "init")
+    try:
+        yield
+    finally:
+        send(pool, "drain", result=None)
+
+
+def register_private_fonts(paths) -> None:
+    text = _framework("CoreText")
+    foundation = _framework("CoreFoundation")
+    create_url = _bind(foundation, "CFURLCreateFromFileSystemRepresentation", c.c_void_p,
+                       c.c_void_p, c.c_char_p, c.c_long, c.c_bool)
+    release = _bind(foundation, "CFRelease", None, c.c_void_p)
+    register = _bind(text, "CTFontManagerRegisterFontsForURL", c.c_bool, c.c_void_p, c.c_int, c.c_void_p)
+    for path in paths:
+        raw = os.fsencode(path.resolve())
+        url = create_url(None, raw, len(raw), False)
+        try:
+            if not url or not register(url, FONT_SCOPE_PROCESS, None):
+                logging.warning("Schrift konnte nicht geladen werden: %s", path.name)
+        finally:
+            if url:
+                release(url)
+
+
+def keyboard_layout():
+    """{character: (key code, Carbon modifiers)} of the active keyboard layout, {} if it cannot be read.
+
+    The lowest level wins: plain, Shift, Option, Shift+Option. Main thread only (Text Input Sources).
+    """
+    carbon = _framework("Carbon")
+    release = _bind(_framework("CoreFoundation"), "CFRelease", None, c.c_void_p)
+    data_bytes = _bind(_framework("CoreFoundation"), "CFDataGetBytePtr", c.c_void_p, c.c_void_p)
+    source_property = _bind(carbon, "TISGetInputSourceProperty", c.c_void_p, c.c_void_p, c.c_void_p)
+    translate = _bind(carbon, "UCKeyTranslate", c.c_int32, c.c_void_p, c.c_uint16, c.c_uint16, c.c_uint32,
+                      c.c_uint32, c.c_uint32, c.POINTER(c.c_uint32), c.c_ulong, c.POINTER(c.c_ulong),
+                      c.POINTER(c.c_uint16))
+    keyboard = _bind(carbon, "LMGetKbdType", c.c_uint8)()
+    layout_data = c.c_void_p.in_dll(carbon, "kTISPropertyUnicodeKeyLayoutData")
+    table = {}
+    # An input method (e.g. Japanese) has no key layout of its own: its ASCII layout stands in.
+    for name in ("TISCopyCurrentKeyboardLayoutInputSource", "TISCopyCurrentASCIICapableKeyboardLayoutInputSource"):
+        source = _bind(carbon, name, c.c_void_p)()
+        if not source:
+            continue
+        try:
+            data = source_property(source, layout_data)
+            layout = data_bytes(data) if data else None
+            if not layout:
+                continue
+            for level in LAYOUT_LEVELS:
+                for code in range(128):
+                    if code in KEYPAD_CODES:
+                        continue
+                    dead, length, text = c.c_uint32(), c.c_ulong(), (c.c_uint16 * 4)()
+                    status = translate(layout, code, KEY_ACTION_DISPLAY, level >> 8, keyboard, NO_DEAD_KEYS,
+                                       c.byref(dead), len(text), c.byref(length), text)
+                    if status == 0 and length.value == 1:
+                        character = chr(text[0])
+                        if character.isprintable() and not character.isspace():
+                            table.setdefault(character, (code, level))
+        finally:
+            release(source)
+        if table:
+            break
+    return table
+
+
+# Drawn buttons ---------------------------------------------------------------------------
+#
+# Tk on macOS paints the system's push button in place of a classic tk.Button and ignores the background
+# it is given: the HUD's colours turn into grey boxes with unreadable labels, above all in dark mode.
+# A label takes every colour. On macOS tk.Button therefore creates a label and adds what makes it a
+# button. ttk buttons draw themselves through the "clam" theme and stay as they are.
+
+BUTTON_ONLY = ("command", "default", "overrelief", "repeatdelay", "repeatinterval")  # unknown to a label
+BUTTON_TAG = "RunbookButton"  # bind tag with the button behaviour, where a real button has its class
+BUTTON_LOOK = {"relief": "raised", "highlightthickness": 1, "state": "normal"}  # a button's defaults on Windows
+FOREGROUND = ("foreground", "fg")
+# A held button keeps its colours unless the guide names others: the system's own would not match.
+ACTIVE_COLOURS = {"activebackground": ("background", "bg"), "activeforeground": FOREGROUND}
+BUTTON_EVENTS = {}  # filled below: event sequence -> handler
+
+
+def _button_init(self, master=None, cnf={}, **kw):
+    options = tkinter._cnfmerge((cnf, kw))
+    self.button_options = dict.fromkeys(BUTTON_ONLY, "")
+    self.button_follows = set(ACTIVE_COLOURS)
+    self.button_focus = True  # Tab reaches an enabled button unless the guide decides on takefocus
+    self.button_disabled = self.button_pressed = False
+    self.button_relief = None  # relief to return to after a hover or a press
+    tkinter.Widget.__init__(self, master, "label")
+    self.button_foreground = tkinter.Misc.cget(self, "foreground")  # colour of the enabled button
+    self.configure({**BUTTON_LOOK, **options})
+    tags = self.bindtags()
+    self.bindtags((tags[0], BUTTON_TAG, *tags[1:]))
+    root = self._root()
+    if not getattr(root, "button_events_bound", False):
+        root.button_events_bound = True
+        for sequence, handler in BUTTON_EVENTS.items():
+            root.bind_class(BUTTON_TAG, sequence, handler)
+
+
+def _button_configure(self, cnf=None, **kw):
+    if isinstance(cnf, str) or (cnf is None and not kw):
+        if cnf in BUTTON_ONLY:
+            return cnf, cnf, cnf.capitalize(), "", self.button_options[cnf]
+        return tkinter.Misc.configure(self, cnf)
+    options = tkinter._cnfmerge((cnf, kw))
+    recolour = bool(options.keys() & {"state", "disabledforeground", *FOREGROUND})
+    for name in BUTTON_ONLY:
+        if name in options:
+            self.button_options[name] = options.pop(name)
+    if "relief" in options:
+        self.button_relief = None  # the guide's relief stands, whatever a press meant to restore
+    if "takefocus" in options:
+        self.button_focus = False
+    if "state" in options:
+        self.button_disabled = str(options["state"]) == "disabled"
+        if self.button_disabled:
+            # Tk on macOS blanks the image of a disabled label, so the label never learns of that state.
+            options["state"] = "normal"
+        if self.button_focus:
+            options["takefocus"] = int(not self.button_disabled)
+    for name in FOREGROUND:
+        if name in options:
+            self.button_foreground = options.pop(name)
+    self.button_follows.difference_update(options)
+    if "activebackground" in self.button_follows:
+        for name in ACTIVE_COLOURS["activebackground"]:
+            if name in options:
+                options["activebackground"] = options[name]
+    if recolour:
+        faded = options["disabledforeground"] if "disabledforeground" in options \
+            else tkinter.Misc.cget(self, "disabledforeground")
+        options["foreground"] = faded if self.button_disabled and str(faded) else self.button_foreground
+        if "activeforeground" in self.button_follows:
+            options["activeforeground"] = self.button_foreground
+    if options:
+        tkinter.Misc.configure(self, options)
+
+
+def _button_cget(self, key):
+    if key in BUTTON_ONLY:
+        return self.button_options[key]
+    if key in FOREGROUND:
+        return self.button_foreground
+    if key == "state" and self.button_disabled:
+        return "disabled"
+    return tkinter.Misc.cget(self, key)
+
+
+def _button_invoke(self):
+    command = self.button_options["command"]
+    if self.button_disabled or not command:
+        return ""
+    return command() if callable(command) else self.tk.eval(command)
+
+
+def _button_show(button, *, held=False, hovered=False):
+    """Draw the button as held down, as hovered or as it rests."""
+    relief = "sunken" if held else button.button_options["overrelief"] if hovered else ""
+    look = {"state": "active" if held else "normal"}
+    if relief:
+        if button.button_relief is None:
+            button.button_relief = tkinter.Misc.cget(button, "relief")
+        look["relief"] = relief
+    elif button.button_relief is not None:
+        look["relief"], button.button_relief = button.button_relief, None
+    tkinter.Misc.configure(button, look)
+
+
+def _button_event(handler):
+    def handle(event):
+        button = event.widget
+        if isinstance(button, tkinter.Button) and button.winfo_exists():
+            handler(button, event)
+    return handle
+
+
+def _button_enter(button, event):
+    if not button.button_disabled:
+        _button_show(button, held=button.button_pressed, hovered=True)
+
+
+def _button_leave(button, event):
+    _button_show(button)
+
+
+def _button_press(button, event):
+    if not button.button_disabled:
+        button.button_pressed = True
+        _button_show(button, held=True)
+
+
+def _button_release(button, event):
+    if not button.button_pressed:
+        return
+    button.button_pressed = False
+    inside = 0 <= event.x < button.winfo_width() and 0 <= event.y < button.winfo_height()
+    _button_show(button, hovered=inside)
+    if inside:
+        button.invoke()
+
+
+BUTTON_EVENTS.update({
+    "<Enter>": _button_event(_button_enter), "<Leave>": _button_event(_button_leave),
+    "<ButtonPress-1>": _button_event(_button_press), "<ButtonRelease-1>": _button_event(_button_release),
+    "<space>": _button_event(lambda button, event: button.invoke()),
+})
+
+
+def draw_buttons():
+    """Let every tk.Button of this process draw itself in the colours the guide gives it."""
+    button = tkinter.Button
+    button.__init__ = _button_init
+    button.configure = button.config = _button_configure
+    button.cget = button.__getitem__ = _button_cget
+    button.invoke = _button_invoke
+    button.flash = lambda self: None
+
+
+class MacOverlay:
+    color_key = False  # AppKit has no colour key for Tk windows: opaque HUD, input switched by the pointer
+    game_chat_hotkey = False  # sending keys to the game needs the accessibility permission
+    game_panel_detection = False
+    boss_fight_detection = False
+
+    def __init__(self):
+        draw_buttons()
+        self.queue = None
+        self.tk = None  # Tk root, known from the first window the guide hands over
+        self.poll_job = None
+        self.windows = {}  # Tk window path -> input state of a window in click mode
+        self._window_for = None  # Tk's lookup of the NSWindow behind a Tk window
+        self.visible_windows = 0
+        self.was_active = False
+        self.previous_app = 0  # pid of the application that was in front before the guide
+        self.focus_return = None  # (due time, visible windows before the click)
+        self.wheel_target = None
+        self.hotkeys = {}  # (key code, modifiers) -> (EventHotKeyRef, hot key id)
+        self.hotkey_actions = {}  # hot key id -> action of poe2_hotkeys
+        self.hotkey_bindings = {}
+        self.hotkey_count = 0
+        self._hotkey_handler = None
+        self._handler_reference = c.c_void_p()
+        self.lock = None
+        folder = Path(tempfile.gettempdir())  # per user on macOS
+        self.lock_path = folder / f"poe2-companion-{os.getuid()}.lock"
+        self.show_path = folder / f"poe2-companion-{os.getuid()}.show"
+
+    # Single instance ------------------------------------------------------------------
+
+    def claim(self):
+        deadline = time.monotonic() + 4
+        requested = set()
+        while True:
+            handle = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    os.close(handle)
+                    raise
+                pid = self._lock_owner(handle)
+                os.close(handle)
+                build = self._peer_build(pid)
+                if build is not None and build >= BUILD:
+                    self.show_path.touch()
+                    return False
+                if pid and build is not None and pid not in requested:
+                    os.kill(pid, signal.SIGTERM)
+                    logging.info("Vorherige Runbook-Instanz zum Schließen aufgefordert.")
+                    requested.add(pid)
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Eine andere Runbook-Instanz läuft noch. Beende ihn mit F10 und starte {BUILD_LABEL} erneut.")
+                time.sleep(.08)
+                continue
+            os.ftruncate(handle, 0)
+            os.write(handle, str(os.getpid()).encode())
+            self.lock = handle
+            self.show_path.unlink(missing_ok=True)
+            signal.signal(signal.SIGTERM, self._terminate)
+            return True
+
+    @staticmethod
+    def _lock_owner(handle):
+        try:
+            return int(os.pread(handle, 16, 0).decode().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+
+    @staticmethod
+    def _peer_build(pid):
+        if not pid:
+            return None
+        try:
+            # macOS has no /proc: lsof lists the loopback ports the other guide listens on.
+            found = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-iTCP@127.0.0.1",
+                                    "-sTCP:LISTEN", "-Fn"], capture_output=True, text=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        builds = [build for port in listening_ports(found.stdout)
+                  if (build := running_guide_build(port)) is not None]
+        return max(builds, default=None)
+
+    def _terminate(self, signum, frame):
+        # A newer guide asks this one to close: take the regular F10 path in the Tk loop.
+        if self.queue is not None:
+            self.queue.put(QUIT_ACTION)
+        else:
+            raise SystemExit(0)
+
+    def recovery_requested(self):
+        try:
+            self.show_path.unlink()
+            return True
+        except OSError:
+            return False
+
+    def requested_commands(self):
+        """Only Windows hands commands from the taskbar's jump list to the running Runbook."""
+        return ()
+
+    def set_jump_list(self, tasks, *, icon=None):
+        """The Dock menu of a Python process is not the guide's to fill."""
+
+    def show_tray_icon(self, root, image, activate, menu, *, icon=None):
+        """The Dock icon takes the tray's part: a click on it shows the guide, Cmd+Q closes it like F10."""
+        root.createcommand("::tk::mac::ReopenApplication", activate)
+        root.createcommand("::tk::mac::Quit", lambda: self.queue.put(QUIT_ACTION) if self.queue is not None else None)
+
+    # Windows and monitors ---------------------------------------------------------------
+
+    def hwnd(self, window):
+        # The Tk toplevel itself serves as handle: geometry stays in Tk's hands.
+        self._adopt(window)
+        return window
+
+    def _adopt(self, window):
+        if self.tk is None:
+            self.tk = window._root()
+            self.poll_job = self.tk.after(POLL_MS, self._poll)
+
+    def _nswindow(self, window):
+        if self._window_for is None:
+            process = c.CDLL(None)  # Tk is loaded with tkinter: its public lookup is found by name
+            for name in ("Tk_MacOSXGetNSWindowForDrawable", "TkMacOSXGetNSWindowForDrawable"):
+                if hasattr(process, name):
+                    self._window_for = _bind(process, name, c.c_void_p, c.c_void_p)
+                    break
+            else:
+                logging.warning("Tk nennt sein Fenster nicht: Spielmodus ohne Klickdurchlässigkeit.")
+                self._window_for = lambda drawable: None
+        return self._window_for(window.winfo_id())
+
+    def dpi_for_window(self, hwnd):
+        # Tk 8.6 counts 72 pixels to the inch on macOS, Tk 9 counts 96: the HUD is laid out for 96.
+        try:
+            return round(96 * float(os.environ.get("POE2_SCALE") or 1))
+        except ValueError:
+            return 96
+
+    def pointer(self):
+        with _pool():
+            height = self._main_height()
+            if height is None:
+                return None
+            point = send(_class("NSEvent"), "mouseLocation", result=NSPoint)
+            return round(point.x), round(height - point.y)
+
+    def mouse_button_held(self):
+        return bool(send(_class("NSEvent"), "pressedMouseButtons", result=c.c_ulong) & 3)  # left or right
+
+    @staticmethod
+    def _screen_list():
+        screens = send(_class("NSScreen"), "screens")
+        count = send(screens, "count", result=c.c_ulong) if screens else 0
+        return [send(screens, "objectAtIndex:", index, arguments=(c.c_ulong,)) for index in range(count)]
+
+    def _main_height(self):
+        screens = self._screen_list()  # the first screen has the menu bar and the origin of both systems
+        return send(screens[0], "frame", result=NSRect).height if screens else None
+
+    def _monitors(self):
+        """[(monitor, work area)] in Tk's coordinates; the work area leaves out the menu bar and the Dock."""
+        with _pool():
+            screens = self._screen_list()
+            if not screens:
+                return []
+            height = send(screens[0], "frame", result=NSRect).height
+            monitors = []
+            for screen in screens:
+                frame, visible = send(screen, "frame", result=NSRect), send(screen, "visibleFrame", result=NSRect)
+                monitors.append((flipped(frame.x, frame.y, frame.width, frame.height, height),
+                                 flipped(visible.x, visible.y, visible.width, visible.height, height)))
+            return monitors
+
+    def work_area(self, *, rect=None, point=None, full_monitor=False):
+        monitors = self._monitors()
+        index = monitor_index([monitor for monitor, _ in monitors], rect=rect, point=point)
+        return None if index is None else monitors[index][0 if full_monitor else 1]
+
+    def display_bounds(self, window):
+        x, y = window.winfo_rootx(), window.winfo_rooty()
+        rect = (x, y, x + max(1, window.winfo_width()), y + max(1, window.winfo_height()))
+        return self.work_area(rect=rect, full_monitor=True)
+
+    def window_pixels(self, window):
+        """The HUD's OBS browser source reads window pixels only on Windows so far."""
+        return None
+
+    def positioned_at(self, hwnd):
+        hwnd.update_idletasks()
+        return hwnd.winfo_rootx(), hwnd.winfo_rooty(), hwnd.winfo_width(), hwnd.winfo_height()
+
+    def place(self, hwnd, x, y, width, height):
+        hwnd.geometry(f"{width}x{height}+{x}+{y}")
+
+    def move_child(self, widget, x, y):
+        """Tk moves the child itself."""
+
+    def style_dialog(self, window, *, palette=None):
+        """Window decorations belong to macOS."""
+
+    def style_popup(self, window, *, border=None):
+        """Popup corners belong to macOS."""
+
+    def repaint_changed_only(self, window):
+        """AppKit keeps a window's content while it is resized; nothing to change."""
+
+    def stack_below(self, window, target, rect):
+        self.place(window, *rect)
+        window.lower(target)
+
+    # Clipboard ----------------------------------------------------------------------------
+
+    def clipboard_sequence(self):
+        return send(send(_class("NSPasteboard"), "generalPasteboard"), "changeCount", result=c.c_long)
+
+    def clipboard_images(self, window):
+        with _pool():
+            board = send(_class("NSPasteboard"), "generalPasteboard")
+            for kind in ("public.png", "public.jpeg", "public.tiff"):
+                if data := send(board, "dataForType:", _string(kind), arguments=(c.c_void_p,)):
+                    return (clipboard_image_png(self._data_bytes(data if kind == "public.png" else self._png(data))),)
+            # A file copied in the Finder.
+            if link := send(board, "stringForType:", _string("public.file-url"), arguments=(c.c_void_p,)):
+                url = send(_class("NSURL"), "URLWithString:", link, arguments=(c.c_void_p,))
+                if path := _text(send(url, "path") if url else None):
+                    return clipboard_image_files([path])
+        return ()
+
+    @staticmethod
+    def _data_bytes(data):
+        size = send(data, "length", result=c.c_ulong)
+        if size > CLIPBOARD_IMAGE_MAX_BYTES:
+            raise ValueError("Clipboard image is too large")
+        return c.string_at(send(data, "bytes"), size)
+
+    @staticmethod
+    def _png(data):
+        """PNG data for a JPEG or TIFF from the pasteboard, decoded by AppKit."""
+        picture = send(_class("NSBitmapImageRep"), "imageRepWithData:", data, arguments=(c.c_void_p,))
+        if not picture:
+            raise OSError("Could not read the binary clipboard image")
+        if (send(picture, "pixelsWide", result=c.c_long) * send(picture, "pixelsHigh", result=c.c_long)
+                > CLIPBOARD_IMAGE_MAX_PIXELS):
+            raise ValueError("Invalid clipboard image dimensions")
+        png = send(picture, "representationUsingType:properties:", PNG_FILE_TYPE,
+                   send(_class("NSDictionary"), "dictionary"), arguments=(c.c_ulong, c.c_void_p))
+        if not png:
+            raise OSError("Could not read the binary clipboard image")
+        return png
+
+    # Game ---------------------------------------------------------------------------------
+
+    def game_panel_view(self):
+        """Reading the game's panels needs a screen recording permission; not available on macOS yet."""
+        return None
+
+    def capture_game_panel_headers(self, view):
+        return None
+
+    def read_game_panel_headers(self, image):
+        return ""
+
+    def capture_game_boss_header(self, view):
+        return None
+
+    def read_game_boss_header(self, bitmap):
+        return ""
+
+    def stop_game_panel_reader(self):
+        """No reader runs on macOS."""
+
+    def allow_item_copy(self):
+        """The game copies an item only on Windows and Linux so far."""
+
+    def item_copy_busy(self):
+        return False
+
+    # Input --------------------------------------------------------------------------------
+    #
+    # AppKit knows no input region: a window takes the mouse as a whole or not at all. In play mode the
+    # guide therefore ignores the mouse until the pointer reaches one of its buttons.
+    #
+    # Tk 9.0 maps a window without title bar (overrideredirect) at the normal window level and with its
+    # "-topmost" switched off, and keeps the keyboard out of it. The poll puts both back after each map.
+
+    def _state(self, window):
+        self._adopt(window)
+        return self.windows.setdefault(str(window), {"window": window, "region": None, "keyboard": False,
+                                                     "applied": None})
+
+    def set_input_region(self, window, rectangles):
+        """Mouse input only inside the rectangles (window coordinates); None: whole window."""
+        state = self._state(window)
+        state["region"] = None if rectangles is None else tuple(rectangles)
+        self._sync_input(state, self.pointer(), False)
+
+    def set_click_mode(self, window, enabled, *, no_activate=False, alpha=255, owner=None, capture=False):
+        self._state(window)["keyboard"] = not no_activate
+        self.set_opacity(window, alpha)
+        # Play mode starts without input; the guide's InputRegion then adds its buttons.
+        self.set_input_region(window, () if enabled else None)
+
+    def set_desktop_mode(self, window):
+        window.attributes("-alpha", 1)
+        self.set_input_region(window, None)
+
+    def set_opacity(self, window, alpha):
+        window.attributes("-alpha", alpha / 255)
+
+    def set_wheel_target(self, owner, rect, exclude=None, *, hover_window=None):
+        # Wheel forwarding in play mode is not available on macOS yet; F9 enables scrolling.
+        self.wheel_target = (owner, rect, exclude) if rect is not None else None
+
+    def _sync_input(self, state, pointer, held):
+        """Apply a window's input state; True while the pointer is on one of its play mode buttons."""
+        window, region = state["window"], state["region"]
+        if not window.winfo_viewable() or not (native := self._nswindow(window)):
+            return False
+        borderless = not send(native, "styleMask", result=c.c_ulong) & TITLED
+        if state["keyboard"] and borderless and not send(native, "canBecomeKeyWindow", result=c.c_bool):
+            # Without "noActivates" the search field and the notes can be typed into.
+            window.tk.call("::tk::unsupported::MacWindowStyle", "style", window._w, "simple")
+            send(native, "setHasShadow:", False, result=None, arguments=(c.c_bool,))
+        on_button = bool(region) and pointer is not None and inside(
+            pointer, (window.winfo_rootx(), window.winfo_rooty()), region)
+        ignore = region is not None and not on_button
+        previous = state["applied"]
+        if held and previous is not None and previous[0] == native:
+            ignore = previous[1]  # a drag stays with the window it began in
+        if previous != (native, ignore):
+            send(native, "setIgnoresMouseEvents:", ignore, result=None, arguments=(c.c_bool,))
+            state["applied"] = native, ignore
+        return on_button
+
+    def _float_windows(self):
+        """Keep the guide's windows without title bar above other applications, like "-topmost" asks."""
+        windows = send(_application(), "windows")
+        kind = _class("TKWindow")
+        visible = 0
+        for index in range(send(windows, "count", result=c.c_ulong)):
+            native = send(windows, "objectAtIndex:", index, arguments=(c.c_ulong,))
+            if (not send(native, "isKindOfClass:", kind, result=c.c_bool, arguments=(c.c_void_p,))
+                    or not send(native, "isVisible", result=c.c_bool)):
+                continue
+            visible += 1
+            if (not send(native, "styleMask", result=c.c_ulong) & TITLED
+                    and send(native, "level", result=c.c_long) < OVERLAY_LEVEL):
+                send(native, "setLevel:", OVERLAY_LEVEL, result=None, arguments=(c.c_long,))
+        return visible
+
+    def _poll(self):
+        self.poll_job = None
+        try:
+            with _pool():
+                visible = self._float_windows()
+                pointer, held = self.pointer(), self.mouse_button_held()
+                on_button = False
+                for path, state in list(self.windows.items()):
+                    if not state["window"].winfo_exists():
+                        del self.windows[path]
+                    elif self._sync_input(state, pointer, held):
+                        on_button = True
+                self._return_focus(pointer, held, on_button, visible)
+                self.visible_windows = visible
+        except TclError:
+            pass  # a window closed between two calls: the next pass sees it gone
+        except Exception:
+            logging.exception("Fensterzustand unter macOS konnte nicht abgeglichen werden.")
+        try:
+            self.poll_job = self.tk.after(POLL_MS, self._poll)
+        except TclError:
+            pass  # the guide is closing
+
+    def _return_focus(self, pointer, held, on_button, visible):
+        """Hand the keyboard back to the game after a click on one of the guide's buttons in play mode.
+
+        A window without title bar still activates its application when it is clicked: the game would stay
+        without keyboard until the player clicks into it. Text fields, and buttons that open a window, keep
+        the guide in front.
+        """
+        application = _application()
+        active = send(application, "isActive", result=c.c_bool)
+        if not active:
+            front = send(send(_class("NSWorkspace"), "sharedWorkspace"), "frontmostApplication")
+            pid = send(front, "processIdentifier", result=c.c_int) if front else 0
+            if pid and pid != os.getpid():
+                self.previous_app = pid
+            self.focus_return = None
+        elif not self.was_active and on_button and self.previous_app:
+            try:
+                target = self.tk.winfo_containing(*pointer)
+            except KeyError:  # a widget tkinter did not create, such as a combobox list
+                target = None
+            if target is None or target.winfo_class() not in TEXT_INPUT_CLASSES:
+                self.focus_return = time.monotonic() + FOCUS_RETURN_DELAY, self.visible_windows
+        self.was_active = active
+        if self.focus_return is None or held or time.monotonic() < self.focus_return[0]:
+            return
+        windows_before, self.focus_return = self.focus_return[1], None
+        key = send(application, "keyWindow")
+        own = {state["applied"][0] for state in self.windows.values() if state["applied"]}
+        if visible > windows_before or (key and key not in own):
+            return  # the button opened a window that takes over
+        game = send(_class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:",
+                    self.previous_app, arguments=(c.c_int,))
+        if not game:
+            return
+        if send(application, "respondsToSelector:", _selector("yieldActivationToApplication:"),
+                result=c.c_bool, arguments=(c.c_void_p,)):
+            send(application, "yieldActivationToApplication:", game, result=None, arguments=(c.c_void_p,))
+        send(game, "activateWithOptions:", 0, result=c.c_bool, arguments=(c.c_ulong,))
+
+    # Global hotkeys -----------------------------------------------------------------------
+    #
+    # Carbon delivers a registered key to the application's event target, which Tk's event loop serves:
+    # the handler runs in the main thread and needs no worker.
+
+    def start_hotkeys(self, queue):
+        self.queue = queue
+        carbon = _framework("Carbon")
+        install = _bind(carbon, "InstallEventHandler", c.c_int32, c.c_void_p, EVENT_HANDLER, c.c_ulong,
+                        c.POINTER(EventTypeSpec), c.c_void_p, c.POINTER(c.c_void_p))
+        pressed = EventTypeSpec(_four_chars("keyb"), 5)  # kEventClassKeyboard, kEventHotKeyPressed
+        self._hotkey_handler = EVENT_HANDLER(self._hotkey_pressed)
+        status = install(self._event_target(), self._hotkey_handler, 1, c.byref(pressed), None,
+                         c.byref(self._handler_reference))
+        if status:
+            logging.warning("Globale Hotkeys nicht verfügbar (Carbon %s).", status)
+            return
+        self._apply_hotkeys(self.hotkey_bindings)
+
+    def configure_hotkeys(self, bindings, *, strict=False):
+        if self._hotkey_handler is None:
+            self.hotkey_bindings = dict(bindings)  # start_hotkeys registers them
+        else:
+            self._apply_hotkeys(dict(bindings), strict=strict)
+
+    @staticmethod
+    def _event_target():
+        return _bind(_framework("Carbon"), "GetApplicationEventTarget", c.c_void_p)()
+
+    def _hotkey_pressed(self, call, event, data):
+        try:
+            parameter = _bind(_framework("Carbon"), "GetEventParameter", c.c_int32, c.c_void_p, c.c_uint32,
+                              c.c_uint32, c.c_void_p, c.c_ulong, c.c_void_p, c.c_void_p)
+            hotkey = EventHotKeyID()
+            # kEventParamDirectObject as typeEventHotKeyID
+            if parameter(event, _four_chars("----"), _four_chars("hkid"), None, c.sizeof(hotkey), None,
+                         c.byref(hotkey)) == 0:
+                action = self.hotkey_actions.get(hotkey.id)
+                if action is not None and hotkey.signature == _four_chars("BSRB"):
+                    self.queue.put(action)
+        except Exception:
+            logging.exception("Hotkey konnte nicht verarbeitet werden.")
+        return 0
+
+    def _register(self, key):
+        """(EventHotKeyRef, hot key id) of a newly registered (key code, modifiers), None if it is taken."""
+        register = _bind(_framework("Carbon"), "RegisterEventHotKey", c.c_int32, c.c_uint32, c.c_uint32,
+                         EventHotKeyID, c.c_void_p, c.c_uint32, c.POINTER(c.c_void_p))
+        self.hotkey_count += 1
+        reference = c.c_void_p()
+        status = register(key[0], key[1], EventHotKeyID(_four_chars("BSRB"), self.hotkey_count),
+                          self._event_target(), 0, c.byref(reference))
+        return None if status or not reference.value else (reference, self.hotkey_count)
+
+    @staticmethod
+    def _unregister(reference):
+        _bind(_framework("Carbon"), "UnregisterEventHotKey", c.c_int32, c.c_void_p)(reference)
+
+    def _apply_hotkeys(self, bindings, *, strict=False):
+        """Register the bindings {action: (modifiers, key)} and release the keys no longer wanted.
+
+        strict: a changed key that cannot be registered raises HotkeyRegistrationError and leaves all keys
+        as they were. Otherwise it is skipped with a log entry, like in LinuxOverlay._grab.
+        """
+        layout = keyboard_layout()
+        previous = self.hotkey_bindings
+        wanted, added = {}, {}
+        for action, raw in bindings.items():
+            changed = strict and previous.get(action) != raw
+            key = mac_hotkey(*raw, layout)
+            reason = "layout" if key is None else "duplicate" if key in wanted else None
+            if reason is None and key not in self.hotkeys:
+                if registered := self._register(key):
+                    added[key] = registered
+                else:
+                    reason = "busy"
+            if reason is None:
+                wanted[key] = action
+            elif changed or strict and reason == "duplicate":
+                for reference, _ in added.values():
+                    self._unregister(reference)
+                raise HotkeyRegistrationError(reason, action)
+            elif reason == "busy":
+                logging.warning("Hotkey %s ist bereits von einem anderen Programm belegt.", action)
+            else:
+                logging.warning("Hotkey %s wird auf dieser Tastatur übersprungen (%s).", action, reason)
+        for key in set(self.hotkeys) - set(wanted):
+            self._unregister(self.hotkeys.pop(key)[0])
+        self.hotkeys.update(added)
+        self.hotkey_actions = {self.hotkeys[key][1]: action for key, action in wanted.items()}
+        self.hotkey_bindings = dict(bindings)
+
+    def close(self):
+        if self.poll_job is not None:
+            try:
+                self.tk.after_cancel(self.poll_job)
+            except TclError:
+                pass
+            self.poll_job = None
+        for reference, _ in self.hotkeys.values():
+            self._unregister(reference)
+        self.hotkeys.clear()
+        if self._handler_reference.value:
+            _bind(_framework("Carbon"), "RemoveEventHandler", c.c_int32, c.c_void_p)(self._handler_reference)
+            self._handler_reference = c.c_void_p()
+        if self.lock is not None:
+            os.close(self.lock)
+            self.lock = None
