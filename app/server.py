@@ -520,6 +520,9 @@ def find_client_log(settings):
             pass
         candidates.append(steamapps / "common" / install_dir / "logs" / "Client.txt")
         candidates.append(steamapps / "common" / "Path of Exile 2" / "logs" / "Client.txt")
+        if sys.platform == "darwin":  # the native macOS client keeps its log in Cache/Logs
+            candidates.append(steamapps / "common" / install_dir / "Cache" / "Logs" / "Client.txt")
+            candidates.append(steamapps / "common" / "Path of Exile 2" / "Cache" / "Logs" / "Client.txt")
 
     if sys.platform == "win32":
         for env_name in ("ProgramFiles(x86)", "ProgramFiles"):

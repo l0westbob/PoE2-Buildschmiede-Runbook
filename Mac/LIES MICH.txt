@@ -62,7 +62,9 @@ UNTERSCHIEDE ZU WINDOWS
 HILFE
 
 • Gebiet wird nicht erkannt: In Optionen „Client.txt wählen“ anklicken.
-  Die Datei liegt im Ordner „logs“ der PoE2-Installation.
+  Die Datei liegt im Ordner „Cache/Logs“ der PoE2-Installation, etwa unter
+  ~/Library/Application Support/Steam/steamapps/common/Path of Exile 2/Cache/Logs/
+  Im Auswahlfenster öffnet Cmd+Umschalt+G die Eingabe für diesen Pfad.
 • Das Runbook liegt nicht über dem Spiel: In PoE2 „Fenster“ oder
   „Randloses Fenster“ einstellen.
 • OBS-Browserquelle: http://127.0.0.1:8765/race-overlay.html
