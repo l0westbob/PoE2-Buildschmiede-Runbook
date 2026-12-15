@@ -35,12 +35,14 @@ Bearbeiten, F10 beendet das Runbook, Strg+Umschalt+F9 holt die Bedienung
 zurück. F6 startet, pausiert und setzt den Speedrun-Timer fort. F7 setzt
 den Lauf zurück. F4 steuert die Boss-Zeit.
 
-Auf Mac-Tastaturen liegen auf F1 bis F12 Helligkeit und Lautstärke. Halte
-dazu Fn gedrückt oder schalte unter Systemeinstellungen → Tastatur →
-Tastaturkurzbefehle → Funktionstasten die Standard-Funktionstasten ein.
+Auf Apple-Tastaturen und MacBooks liegen auf F1 bis F12 Helligkeit und
+Lautstärke. Halte dort Fn gedrückt oder schalte unter Systemeinstellungen →
+Tastatur → Tastaturkurzbefehle → Funktionstasten die Standard-Funktionstasten
+ein. Tastaturen anderer Hersteller senden F1 bis F12 direkt.
 Unter Optionen → Tastenkürzel steht Strg für Control, Alt für Option und
-Win für Command. Belegt macOS oder ein anderes Programm eine Taste, wähle
-dort eine andere.
+Win für Command. Auf einer PC-Tastatur sind das die Tasten Strg, Alt und
+Windows. Belegt macOS oder ein anderes Programm eine Taste, wähle dort eine
+andere.
 
 Die Hotkeys brauchen keine Freigabe unter Datenschutz & Sicherheit.
 
