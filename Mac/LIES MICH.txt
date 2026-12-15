@@ -55,9 +55,15 @@ Datenschutz & Sicherheit. macOS fragt beim ersten Gebrauch selbst danach.
 Die Freigabe gilt dem Programm, das das Runbook gestartet hat, meist
 „Terminal“. Alles andere läuft ohne Freigabe.
 
+Starte das Runbook dafür per Doppelklick oder aus dem Programm „Terminal“.
+Aus dem Terminal eines anderen Programms gestartet, etwa eines Editors,
+rechnet macOS die Freigaben diesem Programm zu und lehnt unter Umständen
+ab, ohne zu fragen. Fragt macOS nicht, trage „Terminal“ in den
+Systemeinstellungen über das Pluszeichen selbst ein.
+
 • Bedienungshilfen: Das Kürzel für /hideout und „Item prüfen“ im Spiel
   senden Tasten an PoE2. Ohne Freigabe nimmt „Item prüfen“ das Item aus
-  der Zwischenablage: vorher im Spiel kopieren.
+  der Zwischenablage: vorher im Spiel mit Cmd+C kopieren.
 • Bildschirmaufnahme, in neuerem macOS „Bildschirm- &
   Systemaudioaufnahme“: Die Erkennung von Spielfenstern und Bosskämpfen
   liest den oberen und unteren Rand des Spielfensters, auf dem Mac selbst

@@ -76,7 +76,7 @@ RETURN_KEY = 0x24
 GAME_BUNDLE = "com.ggg.pathofexile2"  # the native client's bundle identifier, in lower case
 KEY_GAP = .008  # seconds between two key events of a chat command
 COPY_KEY_GAP = .03  # the game reads a modifier as let go if its key follows at once
-COPY_RETRY = .45  # seconds the game gets to copy before the other copy key is tried
+COPY_RETRY = .45  # seconds the game gets to copy before the keys are sent once more
 CHAT_OPENS = .03  # seconds the chat gets to open
 HOTKEY_PAUSE = .5  # seconds one of the guide's hotkeys stays off after the guide typed its key
 WINDOWS_ON_SCREEN = 1 | 16  # kCGWindowListOptionOnScreenOnly, kCGWindowListExcludeDesktopElements
@@ -1522,7 +1522,10 @@ class MacOverlay:
     def _typing_allowed(self):
         """True if macOS lets the guide send keys; the first refusal makes macOS show its request."""
         quartz = _framework("CoreGraphics")
-        if _bind(quartz, "CGPreflightPostEventAccess", c.c_bool)():
+        # The accessibility switch in System Settings covers sending keys, but the check for sending keys
+        # alone does not report it.
+        if (_bind(quartz, "CGPreflightPostEventAccess", c.c_bool)()
+                or _bind(_framework("ApplicationServices"), "AXIsProcessTrusted", c.c_bool)()):
             return True
         if not self.typing_asked:
             self.typing_asked = True
@@ -1572,12 +1575,12 @@ class MacOverlay:
     def _send_hideout(self, target):
         self._type(target, chat_strokes(HIDEOUT_COMMAND, keyboard_layout()), KEY_GAP)
 
-    def _copy_game_item(self, target, modifier=COMMAND_KEY):
-        """Cmd+C to the game in front, which copies the item under the mouse; Ctrl+C is the second try."""
+    def _copy_game_item(self, target, again=True):
+        """Cmd+C to the game in front, which copies the item under the mouse; once more if nothing was copied."""
         before = self.clipboard_sequence()
         letter = keyboard_layout().get("c", (ANSI_KEYS["c"], 0))[0]
-        sent = self._type(target, [(letter, modifier, None)], COPY_KEY_GAP)
-        self.copy_check = (target, before, time.monotonic() + COPY_RETRY) if sent and modifier == COMMAND_KEY else None
+        sent = self._type(target, [(letter, COMMAND_KEY, None)], COPY_KEY_GAP)
+        self.copy_check = (target, before, time.monotonic() + COPY_RETRY) if sent and again else None
 
     def _serve_game_keys(self):
         actions = self.hotkey_actions.values()
@@ -1591,7 +1594,7 @@ class MacOverlay:
             if self.clipboard_sequence() != before:
                 self.copy_check = None
             elif time.monotonic() >= due:
-                self._copy_game_item(target, CONTROL_KEY)
+                self._copy_game_item(target, again=False)
         if self.hotkeys_resume is not None and time.monotonic() >= self.hotkeys_resume:
             self.hotkeys_resume = None
             self._apply_hotkeys(self.hotkey_bindings)
