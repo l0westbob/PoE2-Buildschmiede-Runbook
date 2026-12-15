@@ -102,6 +102,21 @@ def mac_keycode(virtual_key, layout):
     return None
 
 
+def virtual_key(keycode, layout):
+    """Win32 virtual-key code of the letter or digit key behind a Tk key event on macOS, else None.
+
+    Option and Shift turn letters and digits into symbols (Option+D types a partial derivative sign). The
+    key itself names the hotkey, as on Windows. Tk packs the key code into the top byte of its keycode.
+    """
+    code = keycode >> 24
+    if not code and keycode >> 16 & 0x3F:
+        return None  # Tk before 8.6.11 kept the key code in these bits instead
+    for character, (key, level) in layout.items():
+        if key == code and level in (0, SHIFT_KEY) and character.isascii() and character.isalnum():
+            return ord(character.upper())
+    return None
+
+
 def mac_hotkey(flags, virtual_key, layout):
     """(key code, Carbon modifiers) of a poe2_hotkeys binding, None if this keyboard has no such key."""
     key = mac_keycode(virtual_key, layout)

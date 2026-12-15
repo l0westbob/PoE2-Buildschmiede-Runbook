@@ -8,7 +8,7 @@ import webbrowser
 from tkinter import ttk
 
 import server
-from plattform import IS_LINUX, IS_WINDOWS
+from plattform import IS_LINUX, pressed_virtual_key
 from poe2_boss_clips import BossClipStore
 from poe2_build_import_interface_controls import PlanLooks, photo, surface_grid
 from poe2_experience import EXPERIENCE_LEVELS
@@ -90,7 +90,7 @@ class SettingsDialogMixin:
             if event.keysym == "Return" and not modifiers:
                 return None
             text = pressed_hotkey(event.keysym, event.char, modifiers, self.language == "en",
-                                  virtual_key=event.keycode if IS_WINDOWS else None)
+                                  virtual_key=pressed_virtual_key(event))
             if text:
                 entry.delete(0, "end")
                 entry.insert(0, text)

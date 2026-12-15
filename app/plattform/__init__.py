@@ -239,6 +239,19 @@ def set_app_id() -> None:
 
 
 @lru_cache(maxsize=None)
+def pressed_virtual_key(event) -> int | None:
+    """Win32 virtual-key code of the key behind a Tk key event, None where Tk does not tell it."""
+    if IS_WINDOWS:
+        return event.keycode
+    if IS_MAC:
+        try:
+            from plattform.macos import keyboard_layout, virtual_key
+            return virtual_key(event.keycode, keyboard_layout())
+        except OSError:
+            return None
+    return None
+
+
 def register_bundled_fonts(folder: Path) -> None:
     """Make bundled fonts available to this process before Tk chooses its fonts."""
     paths = tuple(sorted(folder.glob("*.ttf")))
