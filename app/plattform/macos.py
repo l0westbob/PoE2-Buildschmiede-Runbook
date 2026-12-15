@@ -7,6 +7,7 @@ What this backend provides:
 - click-through: NSWindow.ignoresMouseEvents, switched while the pointer moves on and off the guide's buttons,
 - global hotkeys: Carbon RegisterEventHotKey, which needs no accessibility permission,
 - monitor and work area: NSScreen,
+- menu bar icon: NSStatusItem, as the guide has no Dock icon,
 - single instance: a lock file with handover to a newer build, like on Linux.
 
 Without a colour key the HUD keeps an opaque background; the guide's transparency slider maps to the
@@ -34,7 +35,7 @@ from tkinter import TclError
 from plattform import (CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_PIXELS, clipboard_image_files,
                         clipboard_image_png)
 from poe2_hotkeys import HotkeyRegistrationError, KEYPAD_ENTER, SYMBOL_KEY
-from poe2_overlay_version import BUILD, BUILD_LABEL, running_guide_build
+from poe2_overlay_version import APP_NAME, BUILD, BUILD_LABEL, running_guide_build
 
 FRAMEWORKS = "/System/Library/Frameworks/{0}.framework/{0}"
 QUIT_ACTION = 3  # HUD_HOTKEYS id of "Overlay beenden"
@@ -49,6 +50,10 @@ ACCESSORY = 1  # NSApplicationActivationPolicyAccessory
 ALL_SPACES = 1 << 0 | 1 << 8
 OWN_SPACE = 1 << 1 | 1 << 7 | 1 << 9
 TITLED = 1  # NSWindowStyleMaskTitled
+SQUARE_LENGTH = -2.0  # NSSquareStatusItemLength
+STATUS_ICON = 18  # points a picture in the menu bar is high
+MOUSE_DOWN_MASK = 1 << 1 | 1 << 3  # NSEventMaskLeftMouseDown, NSEventMaskRightMouseDown
+MOUSE_DOWN_EVENTS = (1, 3)  # kCGEventLeftMouseDown, kCGEventRightMouseDown
 PNG_FILE_TYPE = 4  # NSBitmapImageFileTypePNG
 FONT_SCOPE_PROCESS = 1  # kCTFontManagerScopeProcess
 TEXT_INPUT_CLASSES = {"Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox"}
@@ -189,6 +194,10 @@ class NSPoint(c.Structure):
     _fields_ = [("x", c.c_double), ("y", c.c_double)]
 
 
+class NSSize(c.Structure):
+    _fields_ = [("width", c.c_double), ("height", c.c_double)]
+
+
 class NSRect(c.Structure):
     _fields_ = [("x", c.c_double), ("y", c.c_double), ("width", c.c_double), ("height", c.c_double)]
 
@@ -202,6 +211,7 @@ class EventTypeSpec(c.Structure):
 
 
 EVENT_HANDLER = c.CFUNCTYPE(c.c_int32, c.c_void_p, c.c_void_p, c.c_void_p)
+ACTION = c.CFUNCTYPE(None, c.c_void_p, c.c_void_p, c.c_void_p)  # -(void)selector:(id)sender
 
 
 def _bind(library, name, result, *args):
@@ -263,6 +273,36 @@ def _text(string):
 
 def _application():
     return send(_class("NSApplication"), "sharedApplication")
+
+
+_targets = {}  # Objective-C target object -> Python function, see _target()
+
+
+@ACTION
+def _target_called(receiver, selector, sender):
+    try:
+        _targets[receiver]()
+    except Exception:
+        logging.exception("Klick auf ein Bedienelement von macOS konnte nicht verarbeitet werden.")
+
+
+def _target(call):
+    """An Objective-C object whose "call:" runs the Python function: target and action of an AppKit control.
+
+    AppKit calls it from inside Tk's event loop, where tkinter must not be entered: the function only notes
+    what happened, and the poll acts on it.
+    """
+    runtime = _runtime()
+    kind = runtime.objc_getClass(b"BuildschmiedeTarget")
+    if not kind:
+        kind = _bind(runtime, "objc_allocateClassPair", c.c_void_p, c.c_void_p, c.c_char_p, c.c_size_t)(
+            _class("NSObject"), b"BuildschmiedeTarget", 0)
+        _bind(runtime, "class_addMethod", c.c_bool, c.c_void_p, c.c_void_p, ACTION, c.c_char_p)(
+            kind, _selector("call:"), _target_called, b"v@:@")
+        _bind(runtime, "objc_registerClassPair", None, c.c_void_p)(kind)
+    target = send(send(kind, "alloc"), "init")
+    _targets[target] = call
+    return target
 
 
 @contextmanager
@@ -539,6 +579,12 @@ class MacOverlay:
         self.previous_app = 0  # pid of the application that was in front before the guide
         self.focus_return = None  # (due time, visible windows before the click)
         self.wheel_target = None
+        self.status_item = None  # NSStatusItem: the guide's icon in the menu bar
+        self.status_button = self.status_target = None
+        self.status_menu = None  # opens the guide's menu at a point of the screen
+        self.status_pressed = False  # set by AppKit, served by the poll
+        self.popups = []  # popup menus that are open, see style_popup
+        self.mouse_downs = None  # the session's count of mouse clicks at the last poll
         self.hotkeys = {}  # (key code, modifiers) -> (EventHotKeyRef, hot key id)
         self.hotkey_actions = {}  # hot key id -> action of poe2_hotkeys
         self.hotkey_bindings = {}
@@ -627,8 +673,98 @@ class MacOverlay:
         """The Dock menu of a Python process is not the guide's to fill."""
 
     def show_tray_icon(self, root, image, activate, menu, *, icon=None):
-        """Without Dock icon (see leave_dock) and menu bar icon, Cmd+Q in one of the guide's windows closes it like F10."""
+        """The guide's icon in the menu bar: a click opens menu(x, y) below it, a second click closes that menu.
+
+        The guide has no Dock icon (see leave_dock), so this icon is where the mouse finds it. A click in the
+        menu bar opens a menu on macOS: activate() is that menu's first entry instead of the left click.
+        Cmd+Q in one of the guide's windows closes it like F10.
+        """
         root.createcommand("::tk::mac::Quit", lambda: self.queue.put(QUIT_ACTION) if self.queue is not None else None)
+        if self.status_item is not None:
+            return
+        self._adopt(root)
+        with _pool():
+            item = send(send(_class("NSStatusBar"), "systemStatusBar"), "statusItemWithLength:", SQUARE_LENGTH,
+                        arguments=(c.c_double,))
+            button = send(item, "button") if item else None
+            source = icon or (image.cget("file") if image is not None else "")
+            picture = send(send(_class("NSImage"), "alloc"), "initWithContentsOfFile:", _string(str(source)),
+                           arguments=(c.c_void_p,))
+            if not button or not picture:
+                if item:
+                    send(send(_class("NSStatusBar"), "systemStatusBar"), "removeStatusItem:", item, result=None,
+                         arguments=(c.c_void_p,))
+                raise OSError("no menu bar icon")
+            send(picture, "setSize:", NSSize(STATUS_ICON, STATUS_ICON), result=None, arguments=(NSSize,))
+            send(button, "setImage:", picture, result=None, arguments=(c.c_void_p,))
+            send(picture, "release", result=None)
+            send(button, "setToolTip:", _string(APP_NAME), result=None, arguments=(c.c_void_p,))
+            self.status_target = _target(self._status_pressed)
+            send(button, "setTarget:", self.status_target, result=None, arguments=(c.c_void_p,))
+            send(button, "setAction:", _selector("call:"), result=None, arguments=(c.c_void_p,))
+            send(button, "sendActionOn:", MOUSE_DOWN_MASK, result=c.c_long, arguments=(c.c_ulong,))
+            # The status bar does not keep the item alive.
+            self.status_item, self.status_button, self.status_menu = send(item, "retain"), button, menu
+
+    def _status_pressed(self):
+        self.status_pressed = True
+
+    def _status_frame(self):
+        """(left, top, right, bottom) of the menu bar icon in Tk's coordinates, None without icon or screen."""
+        if not self.status_button:
+            return None
+        window, height = send(self.status_button, "window"), self._main_height()
+        if not window or height is None:
+            return None
+        frame = send(window, "frame", result=NSRect)
+        return flipped(frame.x, frame.y, frame.width, frame.height, height)
+
+    def _mouse_downs(self):
+        count = _bind(_framework("CoreGraphics"), "CGEventSourceCounterForEventType", c.c_uint32, c.c_int32,
+                      c.c_uint32)
+        return tuple(count(0, kind) for kind in MOUSE_DOWN_EVENTS)  # kCGEventSourceStateCombinedSessionState
+
+    def _reaches_guide(self, pointer):
+        """True if a click at the pointer goes to one of the guide's windows, which Tk then hears of itself."""
+        try:
+            target = self.tk.winfo_containing(*pointer)
+        except KeyError:  # a widget tkinter did not create, such as a combobox list
+            return True
+        if target is None:
+            return False
+        state = self.windows.get(str(target.winfo_toplevel()))
+        return not (state and state["applied"] and state["applied"][1])  # play mode lets the click through
+
+    def _dismiss_popups(self):
+        """Tell the open popup menus of a click beside them; True if there was a menu to tell."""
+        popups, self.popups = [popup for popup in self.popups if popup.winfo_exists()], []
+        for popup in popups:
+            # The menu closes itself as for a click it sees, so the guide's own state follows.
+            beside = {"rootx": popup.winfo_rootx() - 1, "rooty": popup.winfo_rooty() - 1}
+            popup.event_generate("<ButtonPress-1>", **beside)
+            if popup.winfo_exists():
+                popup.event_generate("<ButtonRelease-1>", **beside)
+                self.popups.append(popup)
+        return bool(popups)
+
+    def _serve_menus(self, pointer, icon):
+        """Open the menu bar icon's menu, and close a popup menu that is clicked beside.
+
+        A popup menu has no title bar and its application may not be in front: of a click into the game, the
+        desktop or the menu bar it hears nothing, and would stay open. icon: see _status_frame.
+        """
+        pressed, self.status_pressed = self.status_pressed, False
+        downs = self._mouse_downs()
+        clicked, self.mouse_downs = self.mouse_downs is not None and downs != self.mouse_downs, downs
+        self.popups = [popup for popup in self.popups if popup.winfo_exists()]
+        if pressed and icon is not None:
+            if not self._dismiss_popups():
+                self.status_menu(icon[0], icon[3])
+        elif clicked and self.popups and pointer is not None and not pressed:
+            # A click on the icon reports itself as pressed, here or in the next pass.
+            on_icon = icon is not None and icon[0] <= pointer[0] < icon[2] and icon[1] <= pointer[1] < icon[3]
+            if not on_icon and not self._reaches_guide(pointer):
+                self._dismiss_popups()
 
     # Windows and monitors ---------------------------------------------------------------
 
@@ -724,7 +860,9 @@ class MacOverlay:
         """Window decorations belong to macOS."""
 
     def style_popup(self, window, *, border=None):
-        """Popup corners belong to macOS."""
+        """Aqua keeps a popup menu's corners square. The poll closes the menu on a click beside it."""
+        self._adopt(window)
+        self.popups.append(window)
 
     def repaint_changed_only(self, window):
         """AppKit keeps a window's content while it is resized; nothing to change."""
@@ -893,6 +1031,9 @@ class MacOverlay:
                         on_button = True
                 self._return_focus(pointer, held, on_button, visible)
                 self.visible_windows = visible
+                icon = self._status_frame()
+            # Outside the pool: the guide builds and closes windows here.
+            self._serve_menus(pointer, icon)
         except TclError:
             pass  # a window closed between two calls: the next pass sees it gone
         except Exception:
@@ -1040,6 +1181,14 @@ class MacOverlay:
             except TclError:
                 pass
             self.poll_job = None
+        if self.status_item is not None:
+            with _pool():
+                send(send(_class("NSStatusBar"), "systemStatusBar"), "removeStatusItem:", self.status_item,
+                     result=None, arguments=(c.c_void_p,))
+                send(self.status_item, "release", result=None)
+                send(self.status_target, "release", result=None)
+            _targets.pop(self.status_target, None)
+            self.status_item = self.status_button = self.status_target = None
         for reference, _ in self.hotkeys.values():
             self._unregister(reference)
         self.hotkeys.clear()

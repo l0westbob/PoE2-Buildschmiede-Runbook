@@ -59,8 +59,10 @@ UNTERSCHIEDE ZU WINDOWS
   kopieren. Das Kürzel für /hideout und die Erkennung von Spielfenstern
   und Bosskämpfen gibt es unter macOS noch nicht.
 • Das Runbook hat kein Symbol im Dock: Nur so blendet macOS es über einem
-  Spiel im Vollbild ein. F8 zeigt und versteckt es, Strg+Umschalt+F9 holt
-  die Bedienung zurück, F10 beendet es.
+  Spiel im Vollbild ein. Dafür sitzt sein Symbol in der Menüleiste: Ein
+  Klick öffnet ein Menü mit Anzeigen, Optionen und Beenden. F8 zeigt und
+  versteckt das Runbook, Strg+Umschalt+F9 holt die Bedienung zurück, F10
+  beendet es.
 
 HILFE
 
