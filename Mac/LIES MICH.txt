@@ -46,9 +46,26 @@ Win für Command. Auf einer PC-Tastatur sind das die Tasten Strg, Alt und
 Windows. Belegt macOS oder ein anderes Programm eine Taste, wähle dort eine
 andere.
 
-Die Hotkeys brauchen keine Freigabe unter Datenschutz & Sicherheit. Nur
-das Kürzel für /hideout und „Item prüfen“ im Spiel senden selbst Tasten an
-PoE2 und brauchen dafür die Freigabe „Bedienungshilfen“, siehe unten.
+Die Hotkeys selbst brauchen keine Freigabe unter Datenschutz & Sicherheit.
+
+FREIGABEN
+
+Zwei Funktionen brauchen eine Freigabe unter Systemeinstellungen →
+Datenschutz & Sicherheit. macOS fragt beim ersten Gebrauch selbst danach.
+Die Freigabe gilt dem Programm, das das Runbook gestartet hat, meist
+„Terminal“. Alles andere läuft ohne Freigabe.
+
+• Bedienungshilfen: Das Kürzel für /hideout und „Item prüfen“ im Spiel
+  senden Tasten an PoE2. Ohne Freigabe nimmt „Item prüfen“ das Item aus
+  der Zwischenablage: vorher im Spiel kopieren.
+• Bildschirmaufnahme, in neuerem macOS „Bildschirm- &
+  Systemaudioaufnahme“: Die Erkennung von Spielfenstern und Bosskämpfen
+  liest den oberen und unteren Rand des Spielfensters, auf dem Mac selbst
+  und ohne Internet. Nach der Freigabe das Runbook neu starten. Abschalten
+  lässt sich die Erkennung unter Optionen → Spiel → Automatische
+  Sichtbarkeit.
+
+Beide Funktionen sind neu und im Spiel noch nicht erprobt.
 
 UNTERSCHIEDE ZU WINDOWS
 
@@ -57,13 +74,8 @@ UNTERSCHIEDE ZU WINDOWS
 • Im Spielmodus (F9) sind Reiter, Boss-Links und Schaltflächen anklickbar,
   Klicks auf Text und freie Flächen gehen an PoE2.
 • Scrollen mit dem Mausrad funktioniert im Bearbeitungsmodus (F9).
-• „Item prüfen“ im Spiel und das Kürzel für /hideout senden Tasten an
-  PoE2. macOS fragt beim ersten Mal nach der Freigabe: Systemeinstellungen
-  → Datenschutz & Sicherheit → Bedienungshilfen. Erlaube dort das Programm,
-  das das Runbook gestartet hat, meist „Terminal“. Ohne Freigabe nimmt
-  „Item prüfen“ das Item aus der Zwischenablage: vorher im Spiel kopieren.
-• Die Erkennung von Spielfenstern und Bosskämpfen gibt es unter macOS
-  noch nicht.
+• /hideout, „Item prüfen“ im Spiel und die Erkennung von Spielfenstern
+  und Bosskämpfen brauchen je eine Freigabe, siehe FREIGABEN.
 • Das Runbook hat kein Symbol im Dock: Nur so blendet macOS es über einem
   Spiel im Vollbild ein. Dafür sitzt sein Symbol in der Menüleiste: Ein
   Klick öffnet ein Menü mit Anzeigen, Optionen und Beenden. F8 zeigt und

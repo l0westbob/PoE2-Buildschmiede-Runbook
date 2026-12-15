@@ -7,6 +7,7 @@ What this backend provides:
 - click-through: NSWindow.ignoresMouseEvents, switched while the pointer moves on and off the guide's buttons,
 - global hotkeys: Carbon RegisterEventHotKey, which needs no accessibility permission,
 - keys for the game (/hideout, item copy): Quartz events, which need that permission,
+- game panels and boss fights: a picture of the game window (screen recording permission), read by Vision,
 - monitor and work area: NSScreen,
 - menu bar icon: NSStatusItem, as the guide has no Dock icon,
 - single instance: a lock file with handover to a newer build, like on Linux.
@@ -27,6 +28,7 @@ import os
 from pathlib import Path
 import platform
 import signal
+import struct
 import subprocess
 import tempfile
 import threading
@@ -35,7 +37,8 @@ import tkinter
 from tkinter import TclError
 
 from plattform import (CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_PIXELS, clipboard_image_files,
-                        clipboard_image_png, is_poe2_window)
+                        clipboard_image_png, game_boss_header_region, game_panel_header_height, is_poe2_window,
+                        panel_bitmap)
 from poe2_hotkeys import (HIDEOUT_ACTION, HIDEOUT_COMMAND, ITEM_CHECK_ACTION, ITEM_COPY_ACTION, ITEM_COPY_WAIT,
                           HideoutHotkey, HotkeyRegistrationError, KEYPAD_ENTER, SYMBOL_KEY)
 from poe2_overlay_version import APP_NAME, BUILD, BUILD_LABEL, running_guide_build
@@ -76,6 +79,12 @@ COPY_KEY_GAP = .03  # the game reads a modifier as let go if its key follows at 
 COPY_RETRY = .45  # seconds the game gets to copy before the other copy key is tried
 CHAT_OPENS = .03  # seconds the chat gets to open
 HOTKEY_PAUSE = .5  # seconds one of the guide's hotkeys stays off after the guide typed its key
+WINDOWS_ON_SCREEN = 1 | 16  # kCGWindowListOptionOnScreenOnly, kCGWindowListExcludeDesktopElements
+ONE_WINDOW = 8  # kCGWindowListOptionIncludingWindow: the game without the guide lying over it
+WINDOW_PICTURE = 1 | 16  # kCGWindowImageBoundsIgnoreFraming, kCGWindowImageNominalResolution
+BGRX = 6 | 2 << 12  # kCGImageAlphaNoneSkipFirst, kCGBitmapByteOrder32Little
+CAPTURE_RECHECK = 2.0  # seconds until the screen recording permission is looked up again
+STASH_LABELS = frozenset(("stash", "truhe", "lagertruhe", "gildentruhe"))
 KEY_ACTION_DISPLAY = 3  # kUCKeyActionDisplay
 NO_DEAD_KEYS = 1  # kUCKeyTranslateNoDeadKeysMask
 
@@ -184,6 +193,75 @@ def key_events(strokes):
     return events
 
 
+def game_picture(bounds, monitors, title_bar):
+    """(left, top, width, height) the game draws in, for its window's bounds (left, top, width, height).
+
+    A window that fills a monitor has no title bar; any other is taken to have one.
+    """
+    left, top, width, height = bounds
+    if (left, top, left + width, top + height) in monitors:
+        return bounds
+    return left, top + title_bar, width, height - title_bar
+
+
+def uniform(pixels):
+    """True for a picture of a single colour, as macOS returns it for a window it may not show."""
+    return not any(pixels[index:index + 3] != pixels[:3] for index in range(0, len(pixels), 4092))
+
+
+def panel_region(lines, width, heading_height, region, previous_stash=()):
+    """(texts, stash labels) of one region of a panel picture: "heading", "footer" or "controller".
+
+    lines: per recognized line its words (left, top, right, bottom, text) in pixels. The picture holds the top
+    of the game down to heading_height and below it the bottom of the game. Same rules as the Windows reader
+    (windows_panel_ocr.py), so poe2_game_panels.active_panels finds what it expects.
+    """
+    texts, stash = [], []
+    for words in lines:
+        group, previous = [], None
+        for left, top, right, bottom, text in words:
+            middle = (top + bottom) / 2
+            if (middle >= heading_height) != (region == "footer"):
+                continue
+            if region == "controller" and (left < width * .29 or right > width * .71
+                                           or not heading_height * .36 <= middle <= heading_height * .68):
+                continue
+            if region == "heading" and text.casefold() in STASH_LABELS:
+                # Minimap labels can sit below the title bar. Labels in the world can pass through the title
+                # bar while the player is moving.
+                if top > heading_height * .535:
+                    continue
+                stash.append((left, top, right, bottom))
+                if previous_stash and not any(
+                        min(abs(left - last[0]), abs(right - last[2])) <= .5 * max(bottom - top, last[3] - last[1])
+                        and abs(top - last[1]) <= .5 * max(bottom - top, last[3] - last[1])
+                        for last in previous_stash):
+                    continue
+            if previous and left - previous[2] > 1.5 * max(bottom - top, previous[3] - previous[1]):
+                texts.append(" ".join(group))
+                group = []
+            group.append(text)
+            previous = left, top, right, bottom
+        if group:
+            texts.append(" ".join(group))
+    return texts, stash
+
+
+def panel_text(lines, width, heading_height, previous_stash=()):
+    """(text, stash labels): headings, footer and controller headings of a panel picture, form feeds between."""
+    headings, stash = panel_region(lines, width, heading_height, "heading", previous_stash)
+    footer, controller = (panel_region(lines, width, heading_height, region)[0]
+                          for region in ("footer", "controller"))
+    return "\f".join("\n".join(texts) for texts in (headings, footer, controller)), stash
+
+
+def boss_text(lines, width, height):
+    """The centred lines in the upper part of a boss picture: where the game writes the boss's name."""
+    return "\n".join(" ".join(word[-1] for word in words) for words in lines
+                     if words and .38 * width <= (words[0][0] + words[-1][2]) / 2 <= .62 * width
+                     and (words[0][1] + words[0][3]) / 2 <= height * .8)
+
+
 def overlap(a, b):
     return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
 
@@ -235,6 +313,10 @@ def listening_ports(lsof_output):
 
 class NSPoint(c.Structure):
     _fields_ = [("x", c.c_double), ("y", c.c_double)]
+
+
+class NSRange(c.Structure):
+    _fields_ = [("location", c.c_ulong), ("length", c.c_ulong)]
 
 
 class NSSize(c.Structure):
@@ -606,7 +688,8 @@ def leave_dock():
 class MacOverlay:
     color_key = False  # AppKit has no colour key for Tk windows: opaque HUD, input switched by the pointer
     game_chat_hotkey = True  # macOS asks for the accessibility permission when the first key is due
-    game_panel_detection = False
+    game_panel_detection = False  # set in __init__ by what this macOS offers
+    controller_panel_detection = False
     boss_fight_detection = False
 
     def __init__(self):
@@ -639,6 +722,25 @@ class MacOverlay:
         self.item_copy = HideoutHotkey(self._front_game, self._keys_released, self._copy_game_item,
                                        self.item_copy_ready, ITEM_COPY_WAIT)
         self.copy_check = None  # (game, clipboard count before, time of the second try)
+        quartz = _framework("CoreGraphics")
+        self.boss_fight_detection = all(hasattr(quartz, name) for name in (
+            "CGWindowListCreateImage", "CGWindowListCopyWindowInfo", "CGPreflightScreenCaptureAccess"))
+        try:
+            _framework("Vision")
+            self.text_reader = bool(_runtime().objc_getClass(b"VNRecognizeTextRequest"))
+        except OSError:
+            self.text_reader = False
+        # Without a reader a boss fight still shows by its life bar.
+        self.game_panel_detection = self.controller_panel_detection = self.boss_fight_detection and self.text_reader
+        self.capture_allowed = False
+        self.capture_checked = None  # when the screen recording permission was last looked up
+        self.capture_asked = False  # macOS was asked once to let the guide see the game
+        self.frame = None  # (view, CGImage) of the game window, kept for the captures of one pass
+        self.title_bar = None  # points a window's title bar is high
+        self.stash_labels = ()  # where the last panel picture showed a stash label
+        self.reader_lock = threading.Lock()
+        self.reading = None  # the Vision request under way
+        self.reader_stopped = False
         self._hotkey_handler = None
         self._handler_reference = c.c_void_p()
         self.lock = None
@@ -963,24 +1065,231 @@ class MacOverlay:
 
     # Game ---------------------------------------------------------------------------------
 
+    # Game panels and boss fights ---------------------------------------------------------------
+    #
+    # The guide looks at the top and bottom edge of the game window and reads the text there. macOS shows a
+    # program other windows only with the screen recording permission (Privacy & Security), which belongs to
+    # the program that started the guide, usually Terminal.
+
     def game_panel_view(self):
-        """Reading the game's panels needs a screen recording permission; not available on macOS yet."""
-        return None
+        """(window number, left, top, width, height) of the game's picture while PoE2 is in front, else None."""
+        self._drop_frame()
+        game = self._front_game()
+        if game is None:
+            return None
+        with _pool():
+            found = self._game_window(game)
+            if found is None:
+                return None
+            if self.title_bar is None:
+                frame = send(_class("NSWindow"), "frameRectForContentRect:styleMask:", NSRect(0, 0, 100, 100),
+                             TITLED, result=NSRect, arguments=(NSRect, c.c_ulong))
+                self.title_bar = round(frame.height - 100)
+        window, *bounds = found
+        left, top, width, height = game_picture(tuple(bounds), [monitor for monitor, _ in self._monitors()],
+                                                self.title_bar)
+        if not (640 <= width <= 7680 and height >= 360):
+            return None
+        return window, left, top, width, height
+
+    @staticmethod
+    def _game_window(game):
+        """(window number, left, top, width, height) of the largest window of the process, None without one."""
+        quartz = _framework("CoreGraphics")
+        windows = _bind(quartz, "CGWindowListCopyWindowInfo", c.c_void_p, c.c_uint32, c.c_uint32)(
+            WINDOWS_ON_SCREEN, 0)
+        if not windows:
+            return None
+        rectangle = _bind(quartz, "CGRectMakeWithDictionaryRepresentation", c.c_bool, c.c_void_p, c.POINTER(NSRect))
+        owner, layer, area, ident = (_string(key) for key in (
+            "kCGWindowOwnerPID", "kCGWindowLayer", "kCGWindowBounds", "kCGWindowNumber"))
+
+        def value(entry, key, *, number=True):
+            item = send(entry, "objectForKey:", key, arguments=(c.c_void_p,))
+            return send(item, "longValue", result=c.c_long) if item and number else item
+
+        found = None
+        try:
+            for index in range(send(windows, "count", result=c.c_ulong)):
+                entry = send(windows, "objectAtIndex:", index, arguments=(c.c_ulong,))
+                bounds = NSRect()
+                # Layer 0 holds the ordinary windows of an application.
+                if (value(entry, owner) != game or value(entry, layer) != 0
+                        or not rectangle(value(entry, area, number=False), c.byref(bounds))):
+                    continue
+                if found is None or bounds.width * bounds.height > found[3] * found[4]:
+                    found = (value(entry, ident), round(bounds.x), round(bounds.y), round(bounds.width),
+                             round(bounds.height))
+        finally:
+            _bind(_framework("CoreFoundation"), "CFRelease", None, c.c_void_p)(windows)
+        return found
+
+    def _capture_allowed(self):
+        """True if macOS lets the guide see other windows; the first refusal makes macOS show its request."""
+        now = time.monotonic()
+        if not self.capture_allowed and (self.capture_checked is None
+                                         or now - self.capture_checked >= CAPTURE_RECHECK):
+            quartz = _framework("CoreGraphics")
+            self.capture_checked = now
+            self.capture_allowed = _bind(quartz, "CGPreflightScreenCaptureAccess", c.c_bool)()
+            if not self.capture_allowed and not self.capture_asked:
+                self.capture_asked = True
+                _bind(quartz, "CGRequestScreenCaptureAccess", c.c_bool)()
+                logging.warning("macOS lässt das Runbook das Spielfenster noch nicht sehen. Freigabe unter "
+                                "Systemeinstellungen → Datenschutz & Sicherheit → Bildschirmaufnahme, danach "
+                                "das Runbook neu starten.")
+        return self.capture_allowed
+
+    def _frame(self, view):
+        """CGImage of the game window, one for all captures of a pass; None if macOS gives no picture."""
+        if self.frame is not None and self.frame[0] == view:
+            return self.frame[1]
+        self._drop_frame()
+        if not self._capture_allowed():
+            return None
+        window, left, top, width, height = view
+        image = _bind(_framework("CoreGraphics"), "CGWindowListCreateImage", c.c_void_p, NSRect, c.c_uint32,
+                      c.c_uint32, c.c_uint32)(NSRect(left, top, width, height), ONE_WINDOW, window, WINDOW_PICTURE)
+        if image:
+            self.frame = view, image
+        return image or None
+
+    def _drop_frame(self):
+        if self.frame is not None:
+            _bind(_framework("CoreFoundation"), "CFRelease", None, c.c_void_p)(self.frame[1])
+            self.frame = None
+
+    @staticmethod
+    def _picture_size(image):
+        quartz = _framework("CoreGraphics")
+        return (_bind(quartz, "CGImageGetWidth", c.c_size_t, c.c_void_p)(image),
+                _bind(quartz, "CGImageGetHeight", c.c_size_t, c.c_void_p)(image))
+
+    @staticmethod
+    def _pixels(image, left, top, width, height):
+        """Top-down BGRA pixels of a part of the picture, None if it cannot be drawn."""
+        quartz = _framework("CoreGraphics")
+        release = _bind(_framework("CoreFoundation"), "CFRelease", None, c.c_void_p)
+        part = _bind(quartz, "CGImageCreateWithImageInRect", c.c_void_p, c.c_void_p, NSRect)(
+            image, NSRect(left, top, width, height))
+        if not part:
+            return None
+        # Device RGB hands back the colours as the game set them, without the display's profile.
+        space = _bind(quartz, "CGColorSpaceCreateDeviceRGB", c.c_void_p)()
+        buffer = (c.c_ubyte * (width * height * 4))()
+        context = _bind(quartz, "CGBitmapContextCreate", c.c_void_p, c.c_void_p, c.c_size_t, c.c_size_t, c.c_size_t,
+                        c.c_size_t, c.c_void_p, c.c_uint32)(buffer, width, height, 8, width * 4, space, BGRX)
+        try:
+            if not context:
+                return None
+            _bind(quartz, "CGContextDrawImage", None, c.c_void_p, NSRect, c.c_void_p)(
+                context, NSRect(0, 0, width, height), part)
+            return bytes(buffer)
+        finally:
+            for reference in (context, space, part):
+                if reference:
+                    release(reference)
 
     def capture_game_panel_headers(self, view):
-        return None
-
-    def read_game_panel_headers(self, image):
-        return ""
+        """(bitmap, height of its upper part): the top of the game and below it the game's bottom edge."""
+        image = self._frame(view)
+        if not image:
+            return None
+        width, height = self._picture_size(image)
+        heading = game_panel_header_height(height, include_secondary_line=True)
+        footer = round(height * .075)
+        if width < 640 or heading + footer >= height:
+            return None
+        upper = self._pixels(image, 0, 0, width, heading)
+        lower = self._pixels(image, 0, height - footer, width, footer)
+        if not upper or not lower or uniform(upper):
+            return None
+        return panel_bitmap(width, heading + footer, upper + lower), heading
 
     def capture_game_boss_header(self, view):
-        return None
+        image = self._frame(view)
+        if not image:
+            return None
+        left, top, width, height = game_boss_header_region(*self._picture_size(image))
+        pixels = self._pixels(image, left, top, width, height)
+        return (width, height, pixels) if pixels and not uniform(pixels) else None
+
+    def read_game_panel_headers(self, image):
+        bitmap, heading = image
+        lines, width, _ = self._read_text(bitmap)
+        text, self.stash_labels = panel_text(lines, width, heading, self.stash_labels)
+        return text
 
     def read_game_boss_header(self, bitmap):
-        return ""
+        return boss_text(*self._read_text(bitmap)) if self.text_reader else ""
+
+    def _read_text(self, bitmap):
+        """(lines, width, height): per line of text in the bitmap its words (left, top, right, bottom, text).
+
+        Runs in the panel reader's thread. OSError if Vision cannot read the picture.
+        """
+        width, height = struct.unpack_from("<ii", bitmap, 18)
+        height = abs(height)
+        lines = []
+        with _pool():
+            data = send(_class("NSData"), "dataWithBytes:length:", bitmap, len(bitmap),
+                        arguments=(c.c_char_p, c.c_ulong))
+            handler = send(send(_class("VNImageRequestHandler"), "alloc"), "initWithData:options:", data,
+                           send(_class("NSDictionary"), "dictionary"), arguments=(c.c_void_p, c.c_void_p))
+            request = send(send(_class("VNRecognizeTextRequest"), "alloc"), "init")
+            try:
+                languages = send(_class("NSArray"), "arrayWithObjects:count:",
+                                 (c.c_void_p * 2)(_string("de-DE"), _string("en-US")), 2,
+                                 arguments=(c.c_void_p, c.c_ulong))
+                send(request, "setRecognitionLanguages:", languages, result=None, arguments=(c.c_void_p,))
+                # Names of bosses and panels are no dictionary words.
+                send(request, "setUsesLanguageCorrection:", False, result=None, arguments=(c.c_bool,))
+                with self.reader_lock:
+                    if self.reader_stopped:
+                        return lines, width, height
+                    self.reading = request
+                done = handler and send(handler, "performRequests:error:",
+                                        send(_class("NSArray"), "arrayWithObject:", request, arguments=(c.c_void_p,)),
+                                        None, result=c.c_bool, arguments=(c.c_void_p, c.c_void_p))
+                with self.reader_lock:
+                    self.reading = None
+                    if self.reader_stopped:
+                        return lines, width, height
+                if not done:
+                    raise OSError("Vision could not read the game picture")
+                found = send(request, "results")
+                for index in range(send(found, "count", result=c.c_ulong) if found else 0):
+                    best = send(send(send(found, "objectAtIndex:", index, arguments=(c.c_ulong,)), "topCandidates:", 1,
+                                     arguments=(c.c_ulong,)), "firstObject")
+                    text = _text(send(best, "string")) if best else ""
+                    words, offset = [], 0
+                    for word in text.split():
+                        start = text.index(word, offset)
+                        offset = start + len(word)
+                        # NSRange counts in UTF-16 units.
+                        span = NSRange(len(text[:start].encode("utf-16-le")) // 2, len(word.encode("utf-16-le")) // 2)
+                        place = send(best, "boundingBoxForRange:error:", span, None, arguments=(NSRange, c.c_void_p))
+                        if place:
+                            # Vision measures from the lower left corner, in parts of the picture.
+                            box = send(place, "boundingBox", result=NSRect)
+                            words.append((box.x * width, (1 - box.y - box.height) * height,
+                                          (box.x + box.width) * width, (1 - box.y) * height, word))
+                    if words:
+                        lines.append(words)
+            finally:
+                with self.reader_lock:
+                    self.reading = None
+                    send(request, "release", result=None)
+                if handler:
+                    send(handler, "release", result=None)
+        return lines, width, height
 
     def stop_game_panel_reader(self):
-        """No reader runs on macOS."""
+        """End the reading under way, so the guide closes without waiting for it."""
+        with self.reader_lock:
+            self.reader_stopped = True
+            if self.reading:
+                send(self.reading, "cancel", result=None)
 
     def allow_item_copy(self):
         self.item_copy_ready.set()
@@ -1083,6 +1392,7 @@ class MacOverlay:
                 self.visible_windows = visible
                 icon = self._status_frame()
                 self._serve_game_keys()
+                self._drop_frame()
             # Outside the pool: the guide builds and closes windows here.
             self._serve_menus(pointer, icon)
         except TclError:
@@ -1349,6 +1659,7 @@ class MacOverlay:
                 send(self.status_target, "release", result=None)
             _targets.pop(self.status_target, None)
             self.status_item = self.status_button = self.status_target = None
+        self._drop_frame()
         for reference, _ in self.hotkeys.values():
             self._unregister(reference)
         self.hotkeys.clear()
