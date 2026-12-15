@@ -71,7 +71,8 @@ Systemeinstellungen über das Pluszeichen selbst ein.
   lässt sich die Erkennung unter Optionen → Spiel → Automatische
   Sichtbarkeit.
 
-Beide Funktionen sind neu und im Spiel noch nicht erprobt.
+Im Spiel erprobt sind /hideout, „Item prüfen“ per Taste und die Erkennung
+des Inventars. Die Erkennung von Bosskämpfen ist noch nicht erprobt.
 
 UNTERSCHIEDE ZU WINDOWS
 
