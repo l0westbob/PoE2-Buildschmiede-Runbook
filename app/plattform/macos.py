@@ -6,6 +6,7 @@ ctypes and the Objective-C runtime, like the Linux backend reaches Xlib: nothing
 What this backend provides:
 - click-through: NSWindow.ignoresMouseEvents, switched while the pointer moves on and off the guide's buttons,
 - global hotkeys: Carbon RegisterEventHotKey, which needs no accessibility permission,
+- keys for the game (/hideout, item copy): Quartz events, which need that permission,
 - monitor and work area: NSScreen,
 - menu bar icon: NSStatusItem, as the guide has no Dock icon,
 - single instance: a lock file with handover to a newer build, like on Linux.
@@ -28,13 +29,15 @@ import platform
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import tkinter
 from tkinter import TclError
 
 from plattform import (CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_PIXELS, clipboard_image_files,
-                        clipboard_image_png)
-from poe2_hotkeys import HotkeyRegistrationError, KEYPAD_ENTER, SYMBOL_KEY
+                        clipboard_image_png, is_poe2_window)
+from poe2_hotkeys import (HIDEOUT_ACTION, HIDEOUT_COMMAND, ITEM_CHECK_ACTION, ITEM_COPY_ACTION, ITEM_COPY_WAIT,
+                          HideoutHotkey, HotkeyRegistrationError, KEYPAD_ENTER, SYMBOL_KEY)
 from poe2_overlay_version import APP_NAME, BUILD, BUILD_LABEL, running_guide_build
 
 FRAMEWORKS = "/System/Library/Frameworks/{0}.framework/{0}"
@@ -62,6 +65,17 @@ TEXT_INPUT_CLASSES = {"Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombob
 COMMAND_KEY, SHIFT_KEY, OPTION_KEY, CONTROL_KEY = 0x0100, 0x0200, 0x0800, 0x1000
 MODIFIERS = {1: OPTION_KEY, 2: CONTROL_KEY, 4: SHIFT_KEY, 8: COMMAND_KEY}  # Alt, Ctrl, Shift, Win in poe2_hotkeys
 LAYOUT_LEVELS = (0, SHIFT_KEY, OPTION_KEY, SHIFT_KEY | OPTION_KEY)
+# Keys the guide types into the game: (Carbon modifier, Quartz event flag, key code of the left modifier key).
+MODIFIER_KEYS = ((SHIFT_KEY, 1 << 17, 0x38), (CONTROL_KEY, 1 << 18, 0x3B), (OPTION_KEY, 1 << 19, 0x3A),
+                 (COMMAND_KEY, 1 << 20, 0x37))
+MODIFIER_FLAGS = 1 << 17 | 1 << 18 | 1 << 19 | 1 << 20
+RETURN_KEY = 0x24
+GAME_BUNDLE = "com.ggg.pathofexile2"  # the native client's bundle identifier, in lower case
+KEY_GAP = .008  # seconds between two key events of a chat command
+COPY_KEY_GAP = .03  # the game reads a modifier as let go if its key follows at once
+COPY_RETRY = .45  # seconds the game gets to copy before the other copy key is tried
+CHAT_OPENS = .03  # seconds the chat gets to open
+HOTKEY_PAUSE = .5  # seconds one of the guide's hotkeys stays off after the guide typed its key
 KEY_ACTION_DISPLAY = 3  # kUCKeyActionDisplay
 NO_DEAD_KEYS = 1  # kUCKeyTranslateNoDeadKeysMask
 
@@ -139,6 +153,35 @@ def mac_hotkey(flags, virtual_key, layout):
     """(key code, Carbon modifiers) of a poe2_hotkeys binding, None if this keyboard has no such key."""
     key = mac_keycode(virtual_key, layout)
     return None if key is None else (key[0], carbon_modifiers(flags) | key[1])
+
+
+def chat_strokes(text, layout):
+    """Key strokes (key code, Carbon modifiers, character) that open the game chat, type text and send it.
+
+    layout: see keyboard_layout(). A character the layout reaches only with Option, or not at all, goes as a
+    bare character on key code 0, which a game that reads characters still takes.
+    """
+    strokes = [(RETURN_KEY, 0, None)]
+    for character in text:
+        key = layout.get(character)
+        strokes.append((*key, character) if key and not key[1] & ~SHIFT_KEY else (0, 0, character))
+    return strokes + [(RETURN_KEY, 0, None)]
+
+
+def key_events(strokes):
+    """(key code, pressed, Quartz flags, character) events of the strokes, each modifier pressed around its key."""
+    events = []
+    for code, modifiers, character in strokes:
+        held = [(flag, key) for mask, flag, key in MODIFIER_KEYS if modifiers & mask]
+        flags = 0
+        for flag, key in held:
+            flags |= flag
+            events.append((key, True, flags, None))
+        events += [(code, True, flags, character), (code, False, flags, character)]
+        for flag, key in reversed(held):
+            flags &= ~flag
+            events.append((key, False, flags, None))
+    return events
 
 
 def overlap(a, b):
@@ -562,7 +605,7 @@ def leave_dock():
 
 class MacOverlay:
     color_key = False  # AppKit has no colour key for Tk windows: opaque HUD, input switched by the pointer
-    game_chat_hotkey = False  # sending keys to the game needs the accessibility permission
+    game_chat_hotkey = True  # macOS asks for the accessibility permission when the first key is due
     game_panel_detection = False
     boss_fight_detection = False
 
@@ -589,6 +632,13 @@ class MacOverlay:
         self.hotkey_actions = {}  # hot key id -> action of poe2_hotkeys
         self.hotkey_bindings = {}
         self.hotkey_count = 0
+        self.hotkeys_resume = None  # when the hotkeys the guide typed over are registered again
+        self.typing_asked = False  # macOS was asked once to let the guide send keys
+        self.item_copy_ready = threading.Event()
+        self.hideout = HideoutHotkey(self._front_game, self._keys_released, self._send_hideout)
+        self.item_copy = HideoutHotkey(self._front_game, self._keys_released, self._copy_game_item,
+                                       self.item_copy_ready, ITEM_COPY_WAIT)
+        self.copy_check = None  # (game, clipboard count before, time of the second try)
         self._hotkey_handler = None
         self._handler_reference = c.c_void_p()
         self.lock = None
@@ -933,10 +983,10 @@ class MacOverlay:
         """No reader runs on macOS."""
 
     def allow_item_copy(self):
-        """The game copies an item only on Windows and Linux so far."""
+        self.item_copy_ready.set()
 
     def item_copy_busy(self):
-        return False
+        return self.item_copy.pending is not None or self.copy_check is not None
 
     # Input --------------------------------------------------------------------------------
     #
@@ -1032,6 +1082,7 @@ class MacOverlay:
                 self._return_focus(pointer, held, on_button, visible)
                 self.visible_windows = visible
                 icon = self._status_frame()
+                self._serve_game_keys()
             # Outside the pool: the guide builds and closes windows here.
             self._serve_menus(pointer, icon)
         except TclError:
@@ -1121,10 +1172,119 @@ class MacOverlay:
                          c.byref(hotkey)) == 0:
                 action = self.hotkey_actions.get(hotkey.id)
                 if action is not None and hotkey.signature == _four_chars("BSRB"):
-                    self.queue.put(action)
+                    code = next((key[0] for key, (_, ident) in self.hotkeys.items() if ident == hotkey.id), None)
+                    self._hotkey_action(action, code)
         except Exception:
             logging.exception("Hotkey konnte nicht verarbeitet werden.")
         return 0
+
+    def _hotkey_action(self, action, code):
+        """Queue the action. /hideout and the item check in game type into the game once their keys are let go.
+
+        Runs inside Tk's event loop, like _hotkey_pressed: tkinter must not be entered here.
+        """
+        if action == HIDEOUT_ACTION:
+            if self._front_game() and self._typing_allowed():
+                self.hideout.press(code)
+        elif (action == ITEM_CHECK_ACTION and self._front_game() and self._typing_allowed()
+              and self.item_copy.press(code)):
+            # In game the item under the mouse comes along: the guide notes the clipboard, then the game copies.
+            self.queue.put(ITEM_COPY_ACTION)
+        else:
+            self.queue.put(action)
+
+    # Keys for the game --------------------------------------------------------------------
+    #
+    # Quartz posts key events for the application in front, which macOS allows a program only with the
+    # accessibility permission (Privacy & Security). The permission belongs to the program that started the
+    # guide, usually Terminal.
+
+    @staticmethod
+    def _front_game():
+        """Process id of Path of Exile 2 while it is the application in front, else None."""
+        with _pool():
+            front = send(send(_class("NSWorkspace"), "sharedWorkspace"), "frontmostApplication")
+            if front and (_text(send(front, "bundleIdentifier")).casefold() == GAME_BUNDLE
+                          or is_poe2_window(_text(send(front, "localizedName")))):
+                return send(front, "processIdentifier", result=c.c_int) or None
+        return None
+
+    def _typing_allowed(self):
+        """True if macOS lets the guide send keys; the first refusal makes macOS show its request."""
+        quartz = _framework("CoreGraphics")
+        if _bind(quartz, "CGPreflightPostEventAccess", c.c_bool)():
+            return True
+        if not self.typing_asked:
+            self.typing_asked = True
+            _bind(quartz, "CGRequestPostEventAccess", c.c_bool)()
+            logging.warning("macOS lässt das Runbook noch keine Tasten ans Spiel senden. Freigabe unter "
+                            "Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen.")
+        return False
+
+    @staticmethod
+    def _keys_released(code):
+        """True once the hotkey's key and every modifier are let go: they would join the keys the guide types."""
+        held = code is not None and _bind(_framework("CoreGraphics"), "CGEventSourceKeyState", c.c_bool, c.c_int32,
+                                          c.c_uint16)(0, code)  # kCGEventSourceStateCombinedSessionState
+        return not held and not send(_class("NSEvent"), "modifierFlags", result=c.c_ulong) & MODIFIER_FLAGS
+
+    def _type(self, target, strokes, gap):
+        """Type the strokes (see chat_strokes) into the game if it is still in front; True if they went out."""
+        if self._front_game() != target or not self._typing_allowed():
+            return False
+        quartz = _framework("CoreGraphics")
+        create = _bind(quartz, "CGEventCreateKeyboardEvent", c.c_void_p, c.c_void_p, c.c_uint16, c.c_bool)
+        set_flags = _bind(quartz, "CGEventSetFlags", None, c.c_void_p, c.c_uint64)
+        set_text = _bind(quartz, "CGEventKeyboardSetUnicodeString", None, c.c_void_p, c.c_ulong,
+                         c.POINTER(c.c_uint16))
+        post = _bind(quartz, "CGEventPost", None, c.c_uint32, c.c_void_p)
+        release = _bind(_framework("CoreFoundation"), "CFRelease", None, c.c_void_p)
+        # One of the guide's own hotkeys on such a key would take it away from the game.
+        for key in {(code, modifiers) for code, modifiers, _ in strokes} & set(self.hotkeys):
+            self._unregister(self.hotkeys.pop(key)[0])
+            self.hotkeys_resume = time.monotonic() + HOTKEY_PAUSE
+        for index, (code, pressed, flags, character) in enumerate(key_events(strokes)):
+            if index:
+                time.sleep(gap)
+            event = create(None, code, pressed)
+            if not event:
+                continue
+            set_flags(event, flags)
+            if character:
+                units = character.encode("utf-16-le")
+                set_text(event, len(units) // 2, (c.c_uint16 * (len(units) // 2)).from_buffer_copy(units))
+            post(0, event)  # kCGHIDEventTap
+            release(event)
+            if code == RETURN_KEY and not pressed:
+                time.sleep(CHAT_OPENS)
+        return True
+
+    def _send_hideout(self, target):
+        self._type(target, chat_strokes(HIDEOUT_COMMAND, keyboard_layout()), KEY_GAP)
+
+    def _copy_game_item(self, target, modifier=COMMAND_KEY):
+        """Cmd+C to the game in front, which copies the item under the mouse; Ctrl+C is the second try."""
+        before = self.clipboard_sequence()
+        letter = keyboard_layout().get("c", (ANSI_KEYS["c"], 0))[0]
+        sent = self._type(target, [(letter, modifier, None)], COPY_KEY_GAP)
+        self.copy_check = (target, before, time.monotonic() + COPY_RETRY) if sent and modifier == COMMAND_KEY else None
+
+    def _serve_game_keys(self):
+        actions = self.hotkey_actions.values()
+        for action, hotkey in ((HIDEOUT_ACTION, self.hideout), (ITEM_CHECK_ACTION, self.item_copy)):
+            if action in actions:
+                hotkey.poll()
+            else:
+                hotkey.pending = None
+        if self.copy_check is not None:
+            target, before, due = self.copy_check
+            if self.clipboard_sequence() != before:
+                self.copy_check = None
+            elif time.monotonic() >= due:
+                self._copy_game_item(target, CONTROL_KEY)
+        if self.hotkeys_resume is not None and time.monotonic() >= self.hotkeys_resume:
+            self.hotkeys_resume = None
+            self._apply_hotkeys(self.hotkey_bindings)
 
     def _register(self, key):
         """(EventHotKeyRef, hot key id) of a newly registered (key code, modifiers), None if it is taken."""
