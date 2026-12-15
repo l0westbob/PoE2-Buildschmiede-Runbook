@@ -33,8 +33,9 @@ HOTKEYS
 
 F8 blendet das Runbook ein oder aus, F9 wechselt zwischen Spielmodus und
 Bearbeiten, F10 beendet das Runbook, Strg+Umschalt+F9 holt die Bedienung
-zurück. F6 startet, pausiert und setzt den Speedrun-Timer fort. F7 setzt
-den Lauf zurück. F4 steuert die Boss-Zeit.
+zurück. Die Tasten für den Speedrun-Timer und die Boss-Zeit sind zunächst
+unbelegt: Unter Optionen → Tastenkürzel vergibst du sie, etwa F6 für Start
+und Pause und F7 für das Zurücksetzen.
 
 Auf Apple-Tastaturen und MacBooks liegen auf F1 bis F12 Helligkeit und
 Lautstärke. Halte dort Fn gedrückt oder schalte unter Systemeinstellungen →
