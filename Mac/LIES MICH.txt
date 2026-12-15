@@ -52,14 +52,26 @@ FREIGABEN
 
 Zwei Funktionen brauchen eine Freigabe unter Systemeinstellungen →
 Datenschutz & Sicherheit. macOS fragt beim ersten Gebrauch selbst danach.
-Die Freigabe gilt dem Programm, das das Runbook gestartet hat, meist
-„Terminal“. Alles andere läuft ohne Freigabe.
+Alles andere läuft ohne Freigabe.
 
-Starte das Runbook dafür per Doppelklick oder aus dem Programm „Terminal“.
-Aus dem Terminal eines anderen Programms gestartet, etwa eines Editors,
-rechnet macOS die Freigaben diesem Programm zu und lehnt unter Umständen
-ab, ohne zu fragen. Fragt macOS nicht, trage „Terminal“ in den
-Systemeinstellungen über das Pluszeichen selbst ein.
+Eine Freigabe gilt dem Programm, dem macOS das Runbook zurechnet. Als
+Skript gestartet wäre das „Terminal“ samt allem, was sonst dort läuft.
+Deshalb baut der Starter einmalig das Programm „Buildschmiede Runbook“ in
+app/userdata und startet das Runbook darüber: macOS fragt dann unter
+diesem Namen, und so steht es in den Systemeinstellungen. Der Starter
+braucht dafür Apples Entwicklerwerkzeuge, einmalig im Terminal:
+  xcode-select --install
+Hattest du vorher „Terminal“ freigegeben, kannst du dessen Schalter danach
+wieder ausschalten. Fragt macOS nach einem Update des Runbooks erneut oder
+wirkt ein Schalter nicht mehr, entferne den Eintrag „Buildschmiede
+Runbook“ mit dem Minuszeichen und erlaube ihn neu.
+
+Ohne die Entwicklerwerkzeuge startet das Runbook als Skript. Die Freigabe
+gilt dann dem startenden Programm, meist „Terminal“. Starte es in dem Fall
+per Doppelklick oder aus „Terminal“: Aus dem Terminal eines anderen
+Programms, etwa eines Editors, lehnt macOS unter Umständen ab, ohne zu
+fragen. Fragt macOS nicht, trage „Terminal“ über das Pluszeichen selbst
+ein.
 
 • Bedienungshilfen: Das Kürzel für /hideout und „Item prüfen“ im Spiel
   senden Tasten an PoE2. Ohne Freigabe nimmt „Item prüfen“ das Item aus
@@ -72,7 +84,8 @@ Systemeinstellungen über das Pluszeichen selbst ein.
   Sichtbarkeit.
 
 Im Spiel erprobt sind /hideout, „Item prüfen“ per Taste und die Erkennung
-des Inventars. Die Erkennung von Bosskämpfen ist noch nicht erprobt.
+des Inventars. Die Erkennung von Bosskämpfen ist noch nicht erprobt, der
+Start über das eigene Programm im Spiel ebenfalls noch nicht.
 
 UNTERSCHIEDE ZU WINDOWS
 
