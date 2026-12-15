@@ -102,19 +102,26 @@ def mac_keycode(virtual_key, layout):
     return None
 
 
-def virtual_key(keycode, layout):
-    """Win32 virtual-key code of the letter or digit key behind a Tk key event on macOS, else None.
+def pressed_key(keysym, char, keycode, layout):
+    """(keysym, character, Win32 virtual-key code or None) naming the key of a Tk key event in a hotkey field.
 
-    Option and Shift turn letters and digits into symbols (Option+D types a partial derivative sign). The
-    key itself names the hotkey, as on Windows. Tk packs the key code into the top byte of its keycode.
+    Option and Shift make a key type something else (Option+D a partial derivative sign, Option+ü a bullet),
+    and that character may sit on another key as well. The key itself names the hotkey instead, as on
+    Windows: a letter or digit key through its virtual-key code, any other typing key through the character
+    it types on its own. Tk packs the key code into the top byte of its keycode.
     """
     code = keycode >> 24
     if not code and keycode >> 16 & 0x3F:
-        return None  # Tk before 8.6.11 kept the key code in these bits instead
-    for character, (key, level) in layout.items():
-        if key == code and level in (0, SHIFT_KEY) and character.isascii() and character.isalnum():
-            return ord(character.upper())
-    return None
+        return keysym, char, None  # Tk before 8.6.11 kept the key code in these bits instead
+    if code == NAMED_KEYS[0x20]:
+        return "space", " ", None  # Option makes the space bar type a no-break space
+    typed = {level: character for character, (key, level) in layout.items() if key == code}
+    plain, shifted = typed.get(0, ""), typed.get(SHIFT_KEY, "")
+    # AZERTY types its digits with Shift; a letter counts only where the key types it unmodified.
+    for character in (plain, shifted if shifted.isdigit() else ""):
+        if character.isascii() and character.isalnum():
+            return keysym, char, ord(character.upper())
+    return (plain, plain, None) if plain else (keysym, char, None)
 
 
 def mac_hotkey(flags, virtual_key, layout):
@@ -283,17 +290,10 @@ def register_private_fonts(paths) -> None:
 def keyboard_layout():
     """{character: (key code, Carbon modifiers)} of the active keyboard layout, {} if it cannot be read.
 
-    The lowest level wins: plain, Shift, Option, Shift+Option. Main thread only (Text Input Sources).
+    Main thread only (Text Input Sources).
     """
     carbon = _framework("Carbon")
     release = _bind(_framework("CoreFoundation"), "CFRelease", None, c.c_void_p)
-    data_bytes = _bind(_framework("CoreFoundation"), "CFDataGetBytePtr", c.c_void_p, c.c_void_p)
-    source_property = _bind(carbon, "TISGetInputSourceProperty", c.c_void_p, c.c_void_p, c.c_void_p)
-    translate = _bind(carbon, "UCKeyTranslate", c.c_int32, c.c_void_p, c.c_uint16, c.c_uint16, c.c_uint32,
-                      c.c_uint32, c.c_uint32, c.POINTER(c.c_uint32), c.c_ulong, c.POINTER(c.c_ulong),
-                      c.POINTER(c.c_uint16))
-    keyboard = _bind(carbon, "LMGetKbdType", c.c_uint8)()
-    layout_data = c.c_void_p.in_dll(carbon, "kTISPropertyUnicodeKeyLayoutData")
     table = {}
     # An input method (e.g. Japanese) has no key layout of its own: its ASCII layout stands in.
     for name in ("TISCopyCurrentKeyboardLayoutInputSource", "TISCopyCurrentASCIICapableKeyboardLayoutInputSource"):
@@ -301,25 +301,42 @@ def keyboard_layout():
         if not source:
             continue
         try:
-            data = source_property(source, layout_data)
-            layout = data_bytes(data) if data else None
-            if not layout:
-                continue
-            for level in LAYOUT_LEVELS:
-                for code in range(128):
-                    if code in KEYPAD_CODES:
-                        continue
-                    dead, length, text = c.c_uint32(), c.c_ulong(), (c.c_uint16 * 4)()
-                    status = translate(layout, code, KEY_ACTION_DISPLAY, level >> 8, keyboard, NO_DEAD_KEYS,
-                                       c.byref(dead), len(text), c.byref(length), text)
-                    if status == 0 and length.value == 1:
-                        character = chr(text[0])
-                        if character.isprintable() and not character.isspace():
-                            table.setdefault(character, (code, level))
+            table = layout_table(source)
         finally:
             release(source)
         if table:
             break
+    return table
+
+
+def layout_table(source):
+    """{character: (key code, Carbon modifiers)} of one keyboard input source, {} if it has no key layout.
+
+    The lowest level wins: plain, Shift, Option, Shift+Option.
+    """
+    carbon = _framework("Carbon")
+    data_bytes = _bind(_framework("CoreFoundation"), "CFDataGetBytePtr", c.c_void_p, c.c_void_p)
+    source_property = _bind(carbon, "TISGetInputSourceProperty", c.c_void_p, c.c_void_p, c.c_void_p)
+    translate = _bind(carbon, "UCKeyTranslate", c.c_int32, c.c_void_p, c.c_uint16, c.c_uint16, c.c_uint32,
+                      c.c_uint32, c.c_uint32, c.POINTER(c.c_uint32), c.c_ulong, c.POINTER(c.c_ulong),
+                      c.POINTER(c.c_uint16))
+    keyboard = _bind(carbon, "LMGetKbdType", c.c_uint8)()
+    data = source_property(source, c.c_void_p.in_dll(carbon, "kTISPropertyUnicodeKeyLayoutData"))
+    layout = data_bytes(data) if data else None
+    table = {}
+    if not layout:
+        return table
+    for level in LAYOUT_LEVELS:
+        for code in range(128):
+            if code in KEYPAD_CODES:
+                continue
+            dead, length, text = c.c_uint32(), c.c_ulong(), (c.c_uint16 * 4)()
+            status = translate(layout, code, KEY_ACTION_DISPLAY, level >> 8, keyboard, NO_DEAD_KEYS,
+                               c.byref(dead), len(text), c.byref(length), text)
+            if status == 0 and length.value == 1:
+                character = chr(text[0])
+                if character.isprintable() and not character.isspace():
+                    table.setdefault(character, (code, level))
     return table
 
 

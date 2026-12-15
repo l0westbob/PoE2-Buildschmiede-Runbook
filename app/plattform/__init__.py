@@ -239,17 +239,17 @@ def set_app_id() -> None:
 
 
 @lru_cache(maxsize=None)
-def pressed_virtual_key(event) -> int | None:
-    """Win32 virtual-key code of the key behind a Tk key event, None where Tk does not tell it."""
+def pressed_key(event) -> tuple[str, str, int | None]:
+    """(keysym, character, Win32 virtual-key code or None) of a Tk key event, as a hotkey field names the key."""
     if IS_WINDOWS:
-        return event.keycode
+        return event.keysym, event.char, event.keycode
     if IS_MAC:
         try:
-            from plattform.macos import keyboard_layout, virtual_key
-            return virtual_key(event.keycode, keyboard_layout())
+            from plattform import macos
+            return macos.pressed_key(event.keysym, event.char, event.keycode, macos.keyboard_layout())
         except OSError:
-            return None
-    return None
+            pass
+    return event.keysym, event.char, None
 
 
 def register_bundled_fonts(folder: Path) -> None:
