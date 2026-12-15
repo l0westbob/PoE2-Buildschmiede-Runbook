@@ -238,7 +238,6 @@ def set_app_id() -> None:
         windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
 
 
-@lru_cache(maxsize=None)
 def pressed_key(event) -> tuple[str, str, int | None]:
     """(keysym, character, Win32 virtual-key code or None) of a Tk key event, as a hotkey field names the key."""
     if IS_WINDOWS:
@@ -252,6 +251,7 @@ def pressed_key(event) -> tuple[str, str, int | None]:
     return event.keysym, event.char, None
 
 
+@lru_cache(maxsize=None)
 def register_bundled_fonts(folder: Path) -> None:
     """Make bundled fonts available to this process before Tk chooses its fonts."""
     paths = tuple(sorted(folder.glob("*.ttf")))
