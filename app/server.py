@@ -1,4 +1,4 @@
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1091,6 +1091,12 @@ class GuideServer(ThreadingHTTPServer):
     def server_bind(self):
         if os.name == "nt":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        if sys.platform == "darwin":
+            # HTTPServer.server_bind also looks up the host name of this address. For an app of its own macOS
+            # counts that as searching the local network, asks for that permission and holds the start meanwhile.
+            super(HTTPServer, self).server_bind()
+            self.server_name, self.server_port = self.server_address[:2]
+            return
         super().server_bind()
 
     def start(self):
