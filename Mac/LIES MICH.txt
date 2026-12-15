@@ -1,7 +1,7 @@
 Buildschmiede Runbook für macOS
 Kampagne, Bosse, Builds & Atlas · Stand v.1.2
 
-VORSCHAU: Die macOS-Fassung ist noch nicht im Spiel abgenommen.
+VORSCHAU: Die macOS-Fassung ist erst kurz mit dem Spiel erprobt.
 Rückmeldungen über „Feedback geben“ in den Optionen helfen sehr.
 
 SCHNELLSTART
@@ -23,7 +23,8 @@ Voraussetzung ist Python 3.10 oder neuer mit Tkinter:
   python.org:  Installer von https://www.python.org/downloads/macos/
   Homebrew:    brew install python python-tk
 Das mit macOS gelieferte Python unter /usr/bin ist zu alt.
-Getestet mit Python 3.15 und Tk 9.0 auf einem Mac mit Apple-Chip.
+Getestet unter macOS 27 auf einem Mac mit Apple-Chip, mit Python 3.15 und
+Tk 9.0 und mit PoE2 aus Steam im Vollbild.
 
 Die Spielansicht lässt sich mit einem festen Faktor vergrößern:
   POE2_SCALE=1.25 sh Buildschmiede-Runbook-starten.command
