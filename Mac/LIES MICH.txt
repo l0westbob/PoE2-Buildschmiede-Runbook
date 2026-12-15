@@ -56,8 +56,9 @@ UNTERSCHIEDE ZU WINDOWS
 • „Item prüfen“ nimmt das Item aus der Zwischenablage: vorher im Spiel
   kopieren. Das Kürzel für /hideout und die Erkennung von Spielfenstern
   und Bosskämpfen gibt es unter macOS noch nicht.
-• Das Runbook erscheint im Dock. Ein Klick auf sein Symbol holt die
-  Bedienung zurück, Cmd+Q beendet es wie F10.
+• Das Runbook hat kein Symbol im Dock: Nur so blendet macOS es über einem
+  Spiel im Vollbild ein. F8 zeigt und versteckt es, Strg+Umschalt+F9 holt
+  die Bedienung zurück, F10 beendet es.
 
 HILFE
 

@@ -42,6 +42,12 @@ POLL_MS = 30  # how often the pointer is compared with the guide's buttons
 FOCUS_RETURN_DELAY = .15  # seconds a clicked button gets before the game has the keyboard again
 # kCGUtilityWindowLevel: where Tk itself keeps "-topmost" windows that have a title bar.
 OVERLAY_LEVEL = 19
+ACCESSORY = 1  # NSApplicationActivationPolicyAccessory
+# NSWindowCollectionBehavior: CanJoinAllSpaces and FullScreenAuxiliary put a window on every space, the
+# fullscreen space of another application included. MoveToActiveSpace, FullScreenPrimary and FullScreenNone
+# contradict them.
+ALL_SPACES = 1 << 0 | 1 << 8
+OWN_SPACE = 1 << 1 | 1 << 7 | 1 << 9
 TITLED = 1  # NSWindowStyleMaskTitled
 PNG_FILE_TYPE = 4  # NSBitmapImageFileTypePNG
 FONT_SCOPE_PROCESS = 1  # kCTFontManagerScopeProcess
@@ -494,6 +500,26 @@ def draw_buttons():
     button.flash = lambda self: None
 
 
+def leave_dock():
+    """Run every Tk root of this process as an accessory application, without Dock icon and menu bar.
+
+    macOS shows a window above another application's fullscreen space, such as PoE2 in fullscreen, only if
+    its application was an accessory when the window was created: a later change does not reach windows that
+    exist. Tk declares itself a regular application while a root starts, so the change follows tkinter.Tk().
+    """
+    create = tkinter.Tk.__init__
+    if getattr(create, "leaves_dock", False):
+        return
+
+    def init(self, *arguments, **options):
+        create(self, *arguments, **options)
+        with _pool():
+            send(_application(), "setActivationPolicy:", ACCESSORY, result=c.c_bool, arguments=(c.c_long,))
+
+    init.leaves_dock = True
+    tkinter.Tk.__init__ = init
+
+
 class MacOverlay:
     color_key = False  # AppKit has no colour key for Tk windows: opaque HUD, input switched by the pointer
     game_chat_hotkey = False  # sending keys to the game needs the accessibility permission
@@ -502,6 +528,7 @@ class MacOverlay:
 
     def __init__(self):
         draw_buttons()
+        leave_dock()
         self.queue = None
         self.tk = None  # Tk root, known from the first window the guide hands over
         self.poll_job = None
@@ -600,8 +627,7 @@ class MacOverlay:
         """The Dock menu of a Python process is not the guide's to fill."""
 
     def show_tray_icon(self, root, image, activate, menu, *, icon=None):
-        """The Dock icon takes the tray's part: a click on it shows the guide, Cmd+Q closes it like F10."""
-        root.createcommand("::tk::mac::ReopenApplication", activate)
+        """Without Dock icon (see leave_dock) and menu bar icon, Cmd+Q in one of the guide's windows closes it like F10."""
         root.createcommand("::tk::mac::Quit", lambda: self.queue.put(QUIT_ACTION) if self.queue is not None else None)
 
     # Windows and monitors ---------------------------------------------------------------
@@ -832,7 +858,10 @@ class MacOverlay:
         return on_button
 
     def _float_windows(self):
-        """Keep the guide's windows without title bar above other applications, like "-topmost" asks."""
+        """Keep the guide's windows without title bar above other applications, like "-topmost" asks.
+
+        Every window that floats, a dialog with title bar included, also follows onto the game's fullscreen space.
+        """
         windows = send(_application(), "windows")
         kind = _class("TKWindow")
         visible = 0
@@ -842,9 +871,12 @@ class MacOverlay:
                     or not send(native, "isVisible", result=c.c_bool)):
                 continue
             visible += 1
-            if (not send(native, "styleMask", result=c.c_ulong) & TITLED
-                    and send(native, "level", result=c.c_long) < OVERLAY_LEVEL):
-                send(native, "setLevel:", OVERLAY_LEVEL, result=None, arguments=(c.c_long,))
+            level = send(native, "level", result=c.c_long)
+            if not send(native, "styleMask", result=c.c_ulong) & TITLED and level < OVERLAY_LEVEL:
+                send(native, "setLevel:", level := OVERLAY_LEVEL, result=None, arguments=(c.c_long,))
+            behaviour = send(native, "collectionBehavior", result=c.c_ulong)
+            if level >= OVERLAY_LEVEL and behaviour != (everywhere := behaviour & ~OWN_SPACE | ALL_SPACES):
+                send(native, "setCollectionBehavior:", everywhere, result=None, arguments=(c.c_ulong,))
         return visible
 
     def _poll(self):
