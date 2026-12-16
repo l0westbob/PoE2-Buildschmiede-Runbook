@@ -10,6 +10,7 @@ from tkinter import font as tkfont, ttk
 import server
 from poe2_experience import DEFAULT_GUIDE_MODE, EXPERIENCE_LEVELS, experience_allows
 from poe2_game_settings_ui import render_settings_panel
+from poe2_hotkeys import ITEM_CHECK_ACTION, display_hotkey
 from poe2_hud_icons import hud_icon
 from poe2_overlay_base import (
     BRAND_URL, CARD_ACCENTS, CARD_BACKGROUNDS, COLOR_INTENSITY, DANGER, DETAILED_DEFAULT_ZOOM, MODE_LABELS, THEMES,
@@ -681,6 +682,8 @@ class OnboardingMixin:
         dialog_position = None
         manually_moved = False
         preview_job = None
+        # The window of the price check view on its step, beside the tutorial like the HUD preview.
+        example = None
 
         def show_preview(x, y, preview_width, preview_height):
             nonlocal preview
@@ -724,6 +727,32 @@ class OnboardingMixin:
             show_preview(preview_x, preview_y, preview_width, preview_height)
             preview.window.lower(dialog)
 
+        def has_example():
+            return example is not None and example.window.winfo_exists()
+
+        def place_example(x, y, window_width, window_height, bounds):
+            work_left, work_top, work_right, work_bottom = bounds
+            gap = px(16)
+            before, after = x - work_left - gap, work_right - x - window_width - gap
+            example_width, example_height = example.fit(max(before, after) - gap)
+            example_height = min(example_height, work_bottom - work_top - px(40))
+            if after >= example_width or after >= before:
+                example_x = max(work_left, min(x + window_width + gap, work_right - example_width))
+            else:
+                example_x = max(work_left, x - gap - example_width)
+            example_y = max(work_top, min(y + (window_height - example_height) // 2,
+                                          work_bottom - example_height - px(32)))
+            example.place(example_x, example_y, example_width, example_height)
+
+        def has_companion():
+            return has_preview() or has_example()
+
+        def place_companion(x, y, window_width, window_height, bounds):
+            if has_preview():
+                place_preview(x, y, window_width, window_height, bounds)
+            elif has_example():
+                place_example(x, y, window_width, window_height, bounds)
+
         def dialog_rect():
             # Where geometry() keeps it: KWin under Wayland reports the window below its title bar.
             return (*window_origin(dialog), dialog.winfo_width(), dialog.winfo_height())
@@ -732,13 +761,13 @@ class OnboardingMixin:
             nonlocal preview_job, manually_moved
             preview_job = None
             x, y, w, h = dialog_rect()
-            if has_preview() and (x, y) != dialog_position:
+            if has_companion() and (x, y) != dialog_position:
                 manually_moved = True
-                place_preview(x, y, w, h, layout._work_area(x, y, w, h))
+                place_companion(x, y, w, h, layout._work_area(x, y, w, h))
 
         def queue_preview(event):
             nonlocal preview_job
-            if event.widget is dialog and has_preview() and window_origin(dialog) != dialog_position:
+            if event.widget is dialog and has_companion() and window_origin(dialog) != dialog_position:
                 if preview_job is not None:
                     dialog.after_cancel(preview_job)
                 preview_job = dialog.after(70, sync_preview)
@@ -757,8 +786,8 @@ class OnboardingMixin:
                 work_left, work_top, work_right, work_bottom = bounds
                 x = max(work_left, min(current_x, work_right - window_width))
                 y = max(work_top, min(current_y, work_bottom - window_height - px(32)))
-                if has_preview():
-                    place_preview(x, y, window_width, window_height, bounds)
+                if has_companion():
+                    place_companion(x, y, window_width, window_height, bounds)
             else:
                 x = (left + right - window_width) // 2
                 y = (top + bottom - window_height) // 2
@@ -775,6 +804,13 @@ class OnboardingMixin:
                         y = preview_y + preview_height + gap
                     if visible:
                         show_preview(preview_x, preview_y, preview_width, preview_height)
+                elif has_example():
+                    gap = px(22)
+                    # Room for the widest view: choosing another one leaves the tutorial where it stands.
+                    reserved = min(example.widest, max(work_width - window_width - 3 * gap, px(380)))
+                    x = left + max(0, (work_width - window_width - gap - reserved) // 2)
+                    if visible:
+                        place_example(x, y, window_width, window_height, (left, top, right, bottom))
             if not has_preview() and preview is not None and preview.window.state() != "withdrawn":
                 preview.layout.finish(persist=False)
                 preview.leave()
@@ -850,6 +886,101 @@ class OnboardingMixin:
                  tr("Die Jetzt-Kachel zeigt dir die nächste Aufgabe. Darunter findest du die Abschnitte deiner Ansicht.",
                     "The Now card shows your next objective. Your view's sections appear below it.")),
             )
+        def close_example():
+            nonlocal example
+            if has_example():
+                example.window.destroy()
+            example = None
+
+        def show_example(view, *, place=True):
+            """The price check in `view`, with an example ring, beside the tutorial."""
+            from poe2_price_view_examples import open_example
+            from poe2_price_views import FULL_VIEW
+
+            nonlocal example
+            close_example()
+            example = open_example(dialog, theme, self.language, px, self, view,
+                                   on_detailed=lambda: show_example(FULL_VIEW))
+            if place:
+                place_dialog()
+
+        def price_view_page():
+            from poe2_price_views import SMALL_VIEWS, view_choices, view_key
+
+            def text(value, parent=content, **options):
+                label = tk.Label(parent, text=value, bg=theme.panel, fg=theme.text, font=body_font, anchor="nw",
+                                 justify="left", wraplength=width, padx=0, pady=0)
+                label.configure(**options)
+                return label
+
+            key = self.keys.get(ITEM_CHECK_ACTION)
+            hotkey = display_hotkey(key, english) if key else ""
+            text(tr(f"Mit {hotkey} prüfst du den Preis des Items unter der Maus. Wähle, wie das Fenster dazu "
+                    "aussieht. Daneben siehst du es mit einem Beispiel.",
+                    f"{hotkey} checks the price of the item under your mouse. Choose how its window looks. "
+                    "An example shows beside this one.") if key else
+                 tr("„Item prüfen“ zeigt den Preis eines Items. Wähle, wie das Fenster dazu aussieht. Daneben "
+                    "siehst du es mit einem Beispiel.",
+                    "“Check item” shows an item's price. Choose how its window looks. An example shows beside "
+                    "this one.")).pack(fill="x", pady=(0, px(10)))
+            choices = view_choices(self.language)
+            small_note = (tr(f"Gilt für Items, die du mit {hotkey} prüfst. Aus Karten und Menüs öffnet sich die "
+                             "ausführliche Ansicht.", f"Applies to items you check with {hotkey}. Cards and menus "
+                             "open the detailed view.") if key else
+                          tr("Gilt für Items, die du per Tastenkürzel prüfst. Aus Karten und Menüs öffnet sich die "
+                             "ausführliche Ansicht.", "Applies to items you check with a shortcut. Cards and menus "
+                             "open the detailed view."))
+            notes = {view: f"{description} {small_note}" if view in SMALL_VIEWS else description
+                     for view, _, description in choices}
+            chosen = view_key(self)
+            grid = tk.Frame(content, bg=theme.panel)
+            grid.pack(fill="x")
+            grid.columnconfigure((0, 1), weight=1, uniform="price_view")
+            tiles = {}
+            for index, (view, name, _) in enumerate(choices):
+                tile = button(grid)
+                tile.configure(text=name, anchor="w", command=lambda view=view: choose(view))
+                tile.grid(row=index // 2, column=index % 2, sticky="ew", pady=(0, px(5)),
+                          padx=(0, px(3)) if index % 2 == 0 else (px(3), 0))
+                tiles[view] = tile
+            box = tk.Frame(content, bg=theme.panel)
+            box.pack(fill="x", pady=(px(5), 0))
+            description = text("", box, fg=muted)
+            description.pack(fill="x")
+            # The longest description sets the height: choosing a view leaves the tutorial's size alone.
+            tallest = 0
+            for note in notes.values():
+                description.configure(text=note)
+                tallest = max(tallest, description.winfo_reqheight())
+            box.configure(height=tallest)
+            box.pack_propagate(False)
+            where = text(tr("Ändern kannst du das jederzeit unter Optionen → Spielansicht.",
+                            "You can change it any time in Options → In-game view."), fg=muted)
+            where.pack(fill="x", pady=(px(8), 0))
+
+            # Under the mouse a tile lights up softly: only the chosen one wears the selection colour.
+            hover = mix_color(theme.selection_color, theme.control, .7)
+
+            def refresh():
+                for view, tile in tiles.items():
+                    selected = view == chosen
+                    tile.configure(fg=theme.selection_text if selected else theme.text,
+                                   bg=theme.selection_color if selected else theme.control,
+                                   activeforeground=theme.selection_text if selected else theme.text,
+                                   activebackground=theme.selection_color if selected else hover)
+                description.configure(text=notes[chosen])
+
+            def choose(view):
+                nonlocal chosen
+                chosen = view
+                self.save_preferences(item_check_view=view)
+                refresh()
+                show_example(view)
+                tiles[view].focus_set()
+
+            refresh()
+            show_example(chosen, place=False)
+
         steps = (
             (tr("Kampagnenansichten", "Campaign views"), (
                 *campaign_rows,
@@ -869,6 +1000,7 @@ class OnboardingMixin:
                  tr("Entsperre die Spielansicht rechts am Schloss und ziehe sie dann an der Kopfzeile.",
                     "Use the lock on the right to unlock the in-game view, then drag it by the header.")),
             )),
+            (tr("Preis-Check-Ansicht wählen", "Choose the price check view"), price_view_page),
             (tr("Die wichtigsten Runbook-Tastenkürzel", "Essential Runbook shortcuts"), (
                 ("eye", shortcut(1), tr("Blendet die gesamte Spielansicht ein oder aus.",
                                         "Shows or hides the entire in-game view.")),
@@ -986,6 +1118,7 @@ class OnboardingMixin:
             nonlocal step, settings_canvas
             step = index
             settings_canvas = None
+            close_example()
             for widget in content.winfo_children():
                 widget.destroy()
             title, rows = steps[step]

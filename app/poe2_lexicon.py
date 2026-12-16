@@ -358,11 +358,12 @@ def _join_ascendancy_term(twin, ident, entry):
 def bundled_lexicon():
     doc = shared.current(shared.LEXICON)
     entries = lexicon_index(validate_lexicon(deepcopy(doc)))
-    atlas_path = DATA_DIR / "shared-data" / "lexicon-atlas.v1.json"
-    with atlas_path.open(encoding="utf-8") as file:
-        atlas = validate_lexicon(json.load(file))
-    for entry in atlas["entries"]:
-        entries.setdefault(entry["id"], entry)
+    # Atlas terms, then the Atlas maps and their bosses (tools/build_map_lexicon.py).
+    for name in ("lexicon-atlas.v1.json", "lexicon-maps.v1.json"):
+        with (DATA_DIR / "shared-data" / name).open(encoding="utf-8") as file:
+            extra = validate_lexicon(json.load(file))
+        for entry in extra["entries"]:
+            entries.setdefault(entry["id"], entry)
     catalogue_terms = ascendancy_terms()
     editorial = {entry["title"].get("en", "").casefold(): entry for entry in entries.values()}
     for ident, entry in catalogue_terms.items():

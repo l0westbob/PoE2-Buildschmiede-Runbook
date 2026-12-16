@@ -23,6 +23,10 @@ ITEM_COPY_ACTION = 20
 ITEM_COPY_WAIT = 2.0
 # Opens the search and lets the player type right away, even while the HUD is locked.
 SEARCH_FOCUS_ACTION = 21
+# Internal: Escape, or B alone on a controller, closes the newest price check window, also with the game in front.
+PRICE_CLOSE_ACTION = 22
+PRICE_CLOSE_KEY = 0x1B  # Escape
+PRICE_CLOSE_PAD = 0x2000  # B, the controller's "back"
 HUD_HOTKEYS = {1: ("HUD anzeigen / verbergen", "F8"), 2: ("HUD bearbeiten", "F9"),
                3: ("Overlay beenden", "F10"), 4: ("Bedienung zurückholen", "Strg+Umschalt+F9"),
                5: ("Start / Pause / Weiter", ""), 6: ("Timer zurücksetzen", ""),
@@ -40,6 +44,33 @@ TIMER_HOTKEY_ACTIONS = {5, 6, 7}
 ADVANCED_HOTKEY_ACTIONS = {13, 14, 15, 16, 17, 18}
 SYMBOL_KEY = 0x10000
 KEYPAD_ENTER = 0x100
+# Controller buttons pressed together: binding (0, PAD_KEY | mask). The mask uses the XInput button bits, the two
+# triggers take the bits above them. Text form "Pad LB+A", in German "Pad Ansicht+Y".
+PAD_KEY = 0x1000000
+PAD_MASK = 0x3FFFF
+PAD_TRIGGERS = (0x10000, 0x20000)  # LT, RT
+# Display order: shoulder buttons and View first, the face buttons last, as the combination is pressed.
+PAD_BUTTONS = (
+    (0x0100, ("LB", "LB"), ("LB", "L1")),
+    (0x0200, ("RB", "RB"), ("RB", "R1")),
+    (0x10000, ("LT", "LT"), ("LT", "L2")),
+    (0x20000, ("RT", "RT"), ("RT", "R2")),
+    (0x0020, ("Ansicht", "View"), ("VIEW", "ANSICHT", "BACK", "SELECT", "SHARE")),
+    (0x0010, ("Menü", "Menu"), ("MENU", "MENÜ", "START", "OPTIONS")),
+    (0x0040, ("L3", "L3"), ("L3", "LS")),
+    (0x0080, ("R3", "R3"), ("R3", "RS")),
+    (0x0001, ("Oben", "Up"), ("UP", "OBEN", "HOCH", "DPADUP")),
+    (0x0002, ("Unten", "Down"), ("DOWN", "UNTEN", "RUNTER", "DPADDOWN")),
+    (0x0004, ("Links", "Left"), ("LEFT", "LINKS", "DPADLEFT")),
+    (0x0008, ("Rechts", "Right"), ("RIGHT", "RECHTS", "DPADRIGHT")),
+    (0x1000, ("A", "A"), ("A", "KREUZ", "CROSS")),
+    (0x2000, ("B", "B"), ("B", "KREIS", "CIRCLE")),
+    (0x4000, ("X", "X"), ("X", "QUADRAT", "SQUARE")),
+    (0x8000, ("Y", "Y"), ("Y", "DREIECK", "TRIANGLE")),
+)
+PAD_ALIASES = {alias: mask for mask, _, aliases in PAD_BUTTONS for alias in aliases}
+PAD_KNOWN = sum(mask for mask, _, _ in PAD_BUTTONS)  # drivers may set bits XInput leaves unused
+PAD_PREFIX = re.compile(r"(?i)^\s*(?:pad|controller|gamepad)\s*:?\s+")
 
 MODIFIERS = {"ALT": 1, "CTRL": 2, "CONTROL": 2, "STRG": 2, "SHIFT": 4, "UMSCHALT": 4,
              "WIN": 8, "WINDOWS": 8, "SUPER": 8, "META": 8}
@@ -117,8 +148,95 @@ KEYSYM_NAMES = {
 }
 
 
+def pad_mask(text):
+    """Button mask of a controller text such as "Pad LB+A", 0 for a controller text with an unknown button, None
+    for keyboard text."""
+    if not PAD_PREFIX.match(text):
+        return None
+    mask = 0
+    for piece in PAD_PREFIX.sub("", text).split("+"):
+        name = re.sub(r"[\s_-]+", "", piece.upper())
+        if name not in PAD_ALIASES:
+            return 0
+        mask |= PAD_ALIASES[name]
+    return mask
+
+
+def pad_text(mask, english=False):
+    """"Pad LB+A" for held buttons, in the HUD's language."""
+    names = [pair[english] for bit, pair, _ in PAD_BUTTONS if mask & bit]
+    return "Pad " + "+".join(names) if names else ""
+
+
+def is_pad_binding(binding):
+    return binding[1] >= PAD_KEY
+
+
+class PadPresses:
+    """Which controller combinations were just pressed. An action fires once, when all of its buttons are held.
+
+    Part of a larger bound combination (Pad Y next to Pad Ansicht+Y) fires when its buttons are let go, and only if
+    the larger one was not completed meanwhile: buttons pressed "together" reach the pad tens of milliseconds apart.
+    """
+
+    def __init__(self):
+        self.masks = {}
+        self.down = set()
+        self.armed = set()
+
+    def update(self, masks, buttons):
+        held = {action for action, mask in masks.items() if mask and buttons & mask == mask}
+        if masks != self.masks:
+            # New or changed bindings wait until their buttons were let go, like the keyboard fallback.
+            self.masks, self.down, self.armed = dict(masks), held, set()
+            return []
+        larger = {action: {other for other, mask in masks.items()
+                           if mask != masks[action] and mask & masks[action] == masks[action]} for action in held}
+        fired = []
+        for action in sorted(held - self.down):
+            (self.armed.add if larger[action] else fired.append)(action)
+        for action in sorted(self.armed):
+            if action in held and not larger[action] & held:
+                continue
+            self.armed.discard(action)
+            if action not in held:
+                fired.append(action)
+        self.down = held
+        return sorted(fired)
+
+
+class PadCapture:
+    """A hotkey field takes the controller combination pressed while it has focus: the largest set of buttons held
+    together, once all of them are let go. Buttons held when the field got focus count only after their release, so
+    a trigger that never quite returns to rest does not block the field."""
+
+    def __init__(self, buttons):
+        self.ignored = (buttons or 0) & PAD_KNOWN
+        self.seen = 0
+
+    def update(self, buttons):
+        buttons = (buttons or 0) & PAD_KNOWN
+        self.ignored &= buttons
+        buttons &= ~self.ignored
+        if buttons:
+            if buttons.bit_count() > self.seen.bit_count():
+                self.seen = buttons
+            return None
+        mask, self.seen = self.seen, 0
+        return mask or None
+
+
+def pad_close_pressed(before, buttons, masks):
+    """B just pressed on its own closes the newest price window. Held with another button it belongs to that
+    combination, and a bound "Pad B" keeps its action."""
+    return (buttons == PRICE_CLOSE_PAD and not before & PRICE_CLOSE_PAD
+            and PRICE_CLOSE_PAD not in masks.values())
+
+
 def display_hotkey(text, english=False):
     """A saved key in the HUD's language: Strg+D reads Ctrl+D in English and the other way round."""
+    if (mask := pad_mask(text)) is not None:
+        return pad_text(mask, english) if mask else text.strip()
     names = {alias.upper(): pair for pair in MODIFIER_NAMES.values() for alias in pair}
     names.update({"CONTROL": MODIFIER_NAMES["ctrl"], "UMSCHALT": MODIFIER_NAMES["shift"]})
     prefix, name = _parts(text.strip())
@@ -266,6 +384,16 @@ def timer_bindings(values, translate=str):
     for action in HUD_HOTKEYS:
         text = values.get(action, "").strip()
         if not text:
+            continue
+        mask = pad_mask(text)
+        if mask is not None:
+            if not mask:
+                raise ValueError(translate("Unbekannter Controller-Knopf: {key}. Nutze z. B. Pad LB+A.").format(key=text))
+            binding = 0, PAD_KEY | mask
+            if binding in used:
+                raise ValueError(translate("{key} ist im Guide bereits belegt.").format(key=text))
+            used.add(binding)
+            bindings[action] = binding
             continue
         prefix, name = _parts(text)
         if any(piece.upper() not in MODIFIERS for piece in prefix):

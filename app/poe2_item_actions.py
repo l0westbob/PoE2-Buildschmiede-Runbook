@@ -37,7 +37,7 @@ MARKET_PRICE_UNITS = ("exalted", "divine", "chaos", "annul")
 # Official Trade options: seller status, listing age and rarity.
 MARKET_STATUSES = ("securable", "available", "onlineleague", "online", "any")
 MARKET_LISTED = ("1hour", "3hours", "12hours", "1day", "3days", "1week", "2weeks", "1month", "2months")
-MARKET_RARITIES = ("normal", "magic", "rare", "nonunique")
+MARKET_RARITIES = ("normal", "magic", "rare", "unique", "nonunique")
 # Prefixes and suffixes each rarity can hold.
 AFFIX_LIMITS = {"normal": 0, "magic": 1, "rare": 3}
 # Item states the game prints on their own line; each is also a Trade filter (misc_filters).
@@ -46,6 +46,9 @@ MARKET_STATES = {"corrupted": ("Corrupted", "Verderbt"), "twice_corrupted": ("Tw
                  "sanctified": ("Sanctified", "Geheiligt"),
                  "fractured_item": ("Fractured Item", "Brüchiger Gegenstand")}
 STATE_LINES = {name.casefold(): key for key, names in MARKET_STATES.items() for name in names}
+# A corrupted item is searched among corrupted listings, any other among uncorrupted ones: a corrupted listing has
+# had its gamble and sells for less (or more) than an item that still has it ahead.
+CORRUPTION_STATES = ("corrupted", "twice_corrupted")
 # Modifier headers of advanced item text (Ctrl+Alt+C), e.g. { Präfix-Modifikator "Blauer" (Level: 4) — Mana }.
 ADVANCED_HEADER = re.compile(r'^\{\s*(?P<kind>[^"{}()—]+?)\s*(?:"(?P<name>[^"{}]*)"\s*)?'
                              r'(?:\((?:Level|Tier|Stufe):\s*\d+\)\s*)?(?:\((?:Rang|Rank):\s*\d+\)\s*)?(?:—[^{}]*)?\}$')
@@ -94,6 +97,7 @@ RARITIES = {"normal": "Normal", "magic": "Magic", "rare": "Rare", "unique": "Uni
 GAME_TAG = re.compile(r" (?P<tag>\((?:implicit|enchant|rune|fractured|crafted|desecrated|mutated)\))$")
 NUMERIC = re.compile(r"[+-]?\d+(?:\.\d+)?")
 LOCAL_NUMBER = re.compile(r"[+-]?\d+(?:[.,]\d+)?")
+DECIMAL_COMMA = re.compile(r"\d,\d")
 ADVANCED_ROLL = re.compile(r"(?<=\d)" + RANGE.pattern)
 TRADE_CATEGORY = {
     "Amulet": "accessory.amulet", "Belt": "accessory.belt", "Ring": "accessory.ring",
@@ -284,7 +288,13 @@ def _english_sections(gear, card, base):
         patterns = _english_stat_patterns()
         for key in ("explicit", "desecrated", "implicit", "rune", "enchant"):
             for line in groups[key]:
-                verified.setdefault((key, line), _known_english_stat(line, patterns))
+                # Lines the affix import did not see go through the roll patterns. A recognised affix can come
+                # back in German with a decimal comma ("+3,05% zu kritischer Trefferchance"); the patterns
+                # translate it too. Other recognised German lines, such as tablet mods, keep their text and find
+                # GGG's German stat later.
+                known = verified.get((key, line))
+                if known is None or (known == line and DECIMAL_COMMA.search(line)):
+                    verified[(key, line)] = _known_english_stat(line, patterns)
             groups[key] = [verified.get((key, line), line) for line in groups[key]]
     for _, group, line, tags in affixes:
         flag = next((tag for tag in tags if tag in ("crafted", "fractured", "mutated")), None)
@@ -515,6 +525,16 @@ def market_item_states(text):
     return tuple(state for state in MARKET_STATES if state in found)
 
 
+def market_corruption_scope(item, both=False):
+    """(states, uncorrupted) for market_search_payload: a corrupted item's state, or uncorrupted listings only.
+
+    `both` widens the search to corrupted and uncorrupted listings alike."""
+    if both:
+        return (), False
+    states = tuple(state for state in item.states if state in CORRUPTION_STATES)
+    return states, not states
+
+
 def _advanced_headers(raw):
     """(group, side, affix name, corrupted, line) for the modifier lines of advanced item text."""
     rows, current = [], None
@@ -635,10 +655,13 @@ def trade_item(gear):
 
     raw = _raw_item(gear)
     league = re.search(r"^League: ([^\r\n]+)", raw, re.M)
-    states = market_item_states(raw)
+    # Catalogue and PoB items carry their state among the status lines of the card.
+    states = market_item_states(raw or "\n".join(groups.get("status", ())))
     sockets = _item_sockets(gear, groups)
     # Only the game's own copy states the weapon's damage with its modifiers; catalogue and PoB items name the base's.
-    dps = (_weapon_dps(groups, sockets["quality"], bool(states) or "Mirrored" in groups.get("status", ()))
+    # A fractured item still takes quality; corrupted, sanctified and mirrored ones no longer change.
+    fixed = any(state != "fractured_item" for state in states) or "Mirrored" in groups.get("status", ())
+    dps = (_weapon_dps(groups, sockets["quality"], fixed)
            if raw and not gear.get("editedImport") and category.startswith("weapon.") else ())
     return TradeItem(card.title, base, category, unique, tuple(filters), unmatched,
                      league[1].strip() if league else "", tuple(market_modifiers), *_item_levels(gear, groups),
@@ -791,8 +814,9 @@ def market_trade_bases(item, language):
                     key=lambda option: (_items().get(option[0], {}).get("mapTier", 0), option[1].casefold(), option[0]))
     german, english = MARKET_CLASS_NAMES[item.category]
     everything = ("", f"Alle {german}" if language != "en" else f"All {english}")
-    if item.category in OWN_BASE_FIRST:
+    if item.category in OWN_BASE_FIRST or item.rarity in ("unique", "relic"):
         # A Delirium Tablet sells unlike a Ritual Tablet and a waystone by its tier: the search starts on the base.
+        # So does a unique whose name is unknown (unidentified): its base tells which uniques it can be.
         own = next(option for option in labels if option[0] == _market_base_name(item.base))
         return (own, everything, *(option for option in labels if option is not own))
     return (everything, *labels)
@@ -1689,17 +1713,19 @@ def market_level_bounds(levels, lowest=1, highest=100):
 def market_search_payload(item, selected, tolerance=10, *, base=None, status="any", bounds=None,
                           currency="", minimum=None, maximum=None, sort="asc", item_level=None,
                           required_level=None, rarity="", listed="", extra=(), states=(), sockets=None,
-                          quality=None):
+                          quality=None, uncorrupted=False):
     """Build the same trade query for marketplace results and the official Trade link.
 
     `extra` holds filters the player added from the affix database; they are always selected.
     `states` asks for listings that are corrupted, twice corrupted or sanctified like the item.
+    `uncorrupted` leaves corrupted listings out (market_corruption_scope).
     `sockets` and `quality` are optional (minimum, maximum) ranges of rune sockets and quality in percent.
     Selected weapon DPS (market_weapon_filters) goes to GGG's equipment filters, selected pseudo totals
     (market_pseudo_totals) to the stats like modifiers.
     """
     if (status not in MARKET_STATUSES or sort not in ("asc", "desc") or rarity and rarity not in MARKET_RARITIES
-            or listed and listed not in MARKET_LISTED or any(state not in MARKET_STATES for state in states)):
+            or listed and listed not in MARKET_LISTED or any(state not in MARKET_STATES for state in states)
+            or uncorrupted and any(state in CORRUPTION_STATES for state in states)):
         raise ValueError("invalid_search")
     percent = _market_number(tolerance)
     if percent is None or not 0 <= percent <= 100:
@@ -1758,8 +1784,11 @@ def market_search_payload(item, selected, tolerance=10, *, base=None, status="an
         trade_filters["indexed"] = {"option": listed}
     if trade_filters:
         filters["trade_filters"] = {"filters": trade_filters}
-    if states:
-        filters["misc_filters"] = {"filters": {state: {"option": "true"} for state in states}}
+    misc = {state: {"option": "true"} for state in states}
+    if uncorrupted:
+        misc["corrupted"] = {"option": "false"}
+    if misc:
+        filters["misc_filters"] = {"filters": misc}
     if filters:
         query["filters"] = filters
     added = {row.id for row in extra}

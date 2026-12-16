@@ -986,6 +986,9 @@ class CompanionPanel:
                               lambda: window.app.open_build_import_interface()))
             tiles.append(("Import build" if english else "Build importieren", "import", None,
                           lambda: window.app.import_build()))
+            if window.allows("campaign_tools"):
+                tiles.append(("PoB2 converter" if english else "PoB2-Konverter", "switch", None,
+                              lambda: window._open_lookup_tool("pob-converter")))
             window._lookup_tiles(parent, tuple(tiles))
             return
         if self.build_id != build["id"]:

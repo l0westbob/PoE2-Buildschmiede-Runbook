@@ -247,10 +247,14 @@ class BuildImportWorkspaceMixin:
                                    command=self.delete_saved)
         self.delete_entry = self.plan_menu.index("end")
         self.pill(right, self.text("Build verwalten ▾", "Manage build ▾"), menu=self.plan_menu, tone="manage")
-        menu = self.menu(right)
+        menu = self.share_menu = self.menu(right)
         menu.add_command(label=self.text("Plan als JSON exportieren …", "Export plan as JSON …"),
                          command=self.export_build)
         menu.add_command(label=self.text("Blueprint-Code kopieren", "Copy Blueprint code"), command=self.copy_code)
+        menu.add_separator()
+        menu.add_command(label=self.text("PoB2-Code kopieren", "Copy PoB2 code"), command=self.copy_pob_code)
+        menu.add_command(label=self.text("Als PoB2-Datei speichern …", "Save as PoB2 file …"),
+                         command=self.export_pob_file)
         self.pill(right, self.text("Teilen und exportieren ▾", "Share and export ▾"), menu=menu)
         self.use_button = self.pill(right, self.text("Im Runbook verwenden →", "Use in Runbook →"), self.use_in_hud,
                                     tone="primary", padx=0).button

@@ -38,7 +38,8 @@ from urllib.request import url2pathname
 from plattform import (CLIPBOARD_IMAGE_MAX_BYTES, clipboard_image_files, clipboard_image_png, game_boss_header_region,
                         game_panel_header_height, is_poe2_window, is_poe_executable, panel_bitmap)
 from poe2_hotkeys import (HIDEOUT_ACTION, HIDEOUT_COMMAND, ITEM_CHECK_ACTION, ITEM_COPY_ACTION, ITEM_COPY_WAIT,
-                         HideoutHotkey, HotkeyRegistrationError, HotkeyUpdates, KEYPAD_ENTER, SYMBOL_KEY)
+                         HideoutHotkey, HotkeyRegistrationError, HotkeyUpdates, KEYPAD_ENTER, PRICE_CLOSE_ACTION,
+                         PRICE_CLOSE_KEY, SYMBOL_KEY)
 from poe2_overlay_version import BUILD, BUILD_LABEL, running_guide_build
 
 IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/jpg")
@@ -312,6 +313,7 @@ MIRROR_HIDDEN_ALPHA = 1  # the Tk window stays mapped and clickable, but practic
 # System tray (freedesktop System Tray Protocol with XEmbed)
 BUTTON_PRESS, EXPOSE, REPARENT_NOTIFY, CONFIGURE_NOTIFY, CLIENT_MESSAGE = 4, 12, 21, 22, 33
 BUTTON_PRESS_MASK, EXPOSURE_MASK, STRUCTURE_NOTIFY_MASK = 1 << 2, 1 << 15, 1 << 17
+SUBSTRUCTURE_NOTIFY_MASK, SUBSTRUCTURE_REDIRECT_MASK = 1 << 19, 1 << 20
 CW_BACK_PIXMAP, CW_EVENT_MASK, PARENT_RELATIVE = 1 << 0, 1 << 11, 1
 SHAPE_BOUNDING, SYSTEM_TRAY_REQUEST_DOCK, XEMBED_MAPPED = 0, 0, 1
 TRAY_ICON_SOURCE = 64  # pixels of the square picture the tray icon is scaled from
@@ -605,6 +607,9 @@ def frame_origin(window):
 
 class LinuxOverlay:
     color_key = False  # X11 has no colour key for Tk windows: opaque HUD, input region instead
+    controller_hotkeys = False  # not yet: controller combinations stay saved but unused (evdev would read them)
+    price_close_active = False  # a price window is open: Escape in game closes it, see set_price_close
+    last_game = None  # the game window the last item check copied from
 
     def __init__(self, xlib=None):
         self.x = xlib or Xlib()
@@ -932,6 +937,29 @@ class LinuxOverlay:
     def allow_item_copy(self):
         self.item_copy_ready.set()
 
+    def set_price_close(self, active):
+        self.price_close_active = bool(active)
+
+    def return_to_game(self):
+        """The price window of an item from the game closed while it held the keyboard: ask the window manager to
+        give the game its keyboard back, as a taskbar click would."""
+        game = self.last_game
+        if not game or self._focused_game_chat() == game:
+            return
+        atom = self.x.intern_atom(self.display, b"_NET_ACTIVE_WINDOW", 0)
+        if not atom:
+            return
+        event = XEvent()
+        message = event.xclient
+        message.type = CLIENT_MESSAGE
+        message.window = game
+        message.message_type = atom
+        message.format = 32
+        message.data[:] = (2, 0, 0, 0, 0)  # source: pager
+        self.x.send_event(self.display, self.root, 0, SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                          c.byref(event))
+        self.x.flush(self.display)
+
     def clipboard_sequence(self):
         return None  # X11 has no copy counter: the guide compares the copied text instead
 
@@ -939,6 +967,7 @@ class LinuxOverlay:
         return self.item_copy_state
 
     def _copy_game_item(self, target, display, root, grabbed):
+        self.last_game = target
         control = self.x.keysym_to_keycode(display, 0xFFE3)  # Control_L
         letter = self.x.keysym_to_keycode(display, 0x63)  # c
         if control and letter:
@@ -1371,6 +1400,9 @@ class LinuxOverlay:
         else:
             self.extra_hotkeys = dict(bindings)
 
+    def controller_buttons(self):
+        return None  # see controller_hotkeys
+
     def _resolve_hotkey(self, display, flags, virtual_key):
         keysym = x_keysym(virtual_key)
         keycode = self.x.keysym_to_keycode(display, keysym)
@@ -1435,6 +1467,30 @@ class LinuxOverlay:
                 self.x.ungrab_key(display, keycode, mask | extra, root)
         self.x.sync(display, 0)
 
+    def _sync_price_close(self, display, root, grab, bindings):
+        """Grab Escape while a price window is open and the game is in front: it closes the window and the game does
+        not see it. In the Runbook's own windows Tk takes Escape, so a field or a dropdown closes first.
+        Returns the grab (keycode, 0), () while another program holds Escape, or None."""
+        wanted = (self.price_close_active and (0, PRICE_CLOSE_KEY) not in (bindings or {}).values()
+                  and self._focused_game_chat() is not None)
+        if wanted and grab is None:
+            keycode = self.x.keysym_to_keycode(display, NAMED_KEYSYMS[PRICE_CLOSE_KEY])
+            if not keycode:
+                return ()
+            before = len(self.errors)
+            for extra in LOCK_VARIANTS:
+                self.x.grab_key(display, keycode, extra, root, 1, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC)
+            self.x.sync(display, 0)
+            if any(code == BAD_ACCESS for owner, code in self.errors[before:] if owner == display):
+                self._ungrab(display, root, {PRICE_CLOSE_ACTION: (keycode, 0)})
+                return ()
+            return keycode, 0
+        if not wanted and grab is not None:
+            if grab:
+                self._ungrab(display, root, {PRICE_CLOSE_ACTION: grab})
+            return None
+        return grab
+
     @staticmethod
     def _key_event(queue, grabbed, held, kind, keycode, state, *, hideout=None, item_copy=None):
         if kind == KEY_RELEASE:
@@ -1467,6 +1523,7 @@ class LinuxOverlay:
                                   lambda target: self._copy_game_item(target, display, root, grabbed),
                                   self.item_copy_ready, ITEM_COPY_WAIT)
         event = XEvent()
+        close_grab = None  # Escape while a price window is open, see _sync_price_close
         try:
             while not self.stop.is_set():
                 requested, result = self.hotkey_updates.take()
@@ -1482,11 +1539,16 @@ class LinuxOverlay:
                 if result is not None:
                     self.extra_hotkeys = wanted
                     result.set_result(None)
+                grab = self._sync_price_close(display, root, close_grab, bindings)
+                if grab and grab != close_grab:
+                    held.discard(PRICE_CLOSE_ACTION)  # its last release may have gone to the game
+                close_grab = grab
+                keys = {**grabbed, PRICE_CLOSE_ACTION: close_grab} if close_grab else grabbed
                 while self.x.pending(display):
                     self.x.next_event(display, c.byref(event))
                     if event.type not in (KEY_PRESS, KEY_RELEASE):
                         continue
-                    self._key_event(queue, grabbed, held, event.type, event.xkey.keycode, event.xkey.state,
+                    self._key_event(queue, keys, held, event.type, event.xkey.keycode, event.xkey.state,
                                     hideout=hideout if self.game_chat_hotkey else None,
                                     item_copy=item_copy if self.game_chat_hotkey else None)
                 if HIDEOUT_ACTION in grabbed:
@@ -1500,7 +1562,7 @@ class LinuxOverlay:
                 self.item_copy_state = item_copy.pending is not None
                 self.stop.wait(.02)
         finally:
-            self._ungrab(display, root, grabbed)
+            self._ungrab(display, root, {**grabbed, PRICE_CLOSE_ACTION: close_grab} if close_grab else grabbed)
             self.x.close_display(display)
 
     def close(self):

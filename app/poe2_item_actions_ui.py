@@ -3,7 +3,7 @@
 import math
 import tkinter as tk
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from queue import Empty, SimpleQueue
 from threading import Thread
@@ -18,7 +18,8 @@ from poe2_build_import_interface_workspace import plan_palette
 from poe2_build_interchange import _pob_item
 from poe2_build_items import RARITY_HEADER, _display_line, item_card, rarity_color, render_item_card
 from poe2_hud_icons import hud_icon
-from poe2_item_actions import (AFFIX_LIMITS, TradeFilter, TradeOfferError, crafter_url, fetch_trade_offers,
+from poe2_item_actions import (AFFIX_LIMITS, CORRUPTION_STATES, TradeFilter, TradeOfferError, crafter_url,
+                               fetch_trade_offers, market_corruption_scope,
                                item_clipboard_text, listing_age, listing_time,
                                market_affix_choices, market_affix_details, market_affix_slots,
                                market_default_filters, market_dps_covers, market_key_rows, market_preselected_totals, market_pseudo_totals, market_row_lines, market_search_payload,
@@ -86,24 +87,35 @@ class _LeagueMenu(PlanMenu):
 
 
 def open_trade_dialog(parent, theme, language, px, app=None, *, listing=None, card=None, existing=None,
-                      item_text=None, gear=None):
+                      item_text=None, gear=None, view=None, selection=None):
+    """Open the price check in the view chosen in the options. An item copied in game may open a small view
+    (quick look, sidebar, notice); a check without one, or of an item from a card, opens a full window.
+    `selection` carries the checked modifiers over from a small view to the full one."""
+    from poe2_price_views import view_class
+
+    kind = view_class(app, view, small=bool(item_text))
     guide = getattr(app, "current", None)
     if getattr(guide, "window", None) is not parent.winfo_toplevel():
         guide = None
     active = guide.lookup_dialog if guide else existing
     if active and active.winfo_exists():
-        active.lift()
-        active.focus_force()
-        if item_text and (dialog := getattr(active, "trade_dialog", None)):
-            dialog.load_item_text(item_text)
-        return active
+        current = getattr(active, "trade_dialog", None)
+        if not (item_text and current is not None and type(current) is not kind):
+            if current is None or current.TAKES_FOCUS:
+                active.lift()
+                active.focus_force()
+            if item_text and current is not None:
+                current.load_item_text(item_text)
+            return active
+        # The view changed in the options since this window opened: the next item opens in the new one.
+        active.destroy()
     if item_text and not listing and (copied := TradeDialog._copied_gear(item_text)) and (found := trade_item(copied)):
         # The copied item is laid out before the window shows: it opens complete instead of filling in on screen.
-        dialog = TradeDialog(parent, found, theme, language, px, app, item_card(copied, language), guide=guide,
-                             gear=copied, checked=True)
+        dialog = kind(parent, found, theme, language, px, app, item_card(copied, language), guide=guide,
+                      gear=copied, checked=True, raw=item_text, selection=selection)
         dialog.search_button.invoke()
         return dialog.window
-    dialog = TradeDialog(parent, listing, theme, language, px, app, card, guide=guide, gear=gear)
+    dialog = kind(parent, listing, theme, language, px, app, card, guide=guide, gear=gear)
     if item_text:
         dialog.load_item_text(item_text)
     return dialog.window
@@ -215,13 +227,15 @@ def render_item_actions(parent, gear, theme, language, px, app=None, *, card=Non
 
 @dataclass
 class _ModifierControls:
+    """The search state of one modifier. Its widgets appear only where a view draws the row: the adjust button,
+    the Min/Max panel (on its first opening), the lock and a chip."""
     modifier: TradeFilter
     checked: tk.BooleanVar
     minimum: tk.StringVar
     maximum: tk.StringVar
     tolerance: tk.StringVar
-    details: ttk.Button
-    inputs: list
+    details: ttk.Button | None = None
+    inputs: list = field(default_factory=list)
     lock: ttk.Button | None = None
     roll: int | float | None = None
     saved_bounds: tuple[str, str] | None = None
@@ -233,11 +247,27 @@ class _ModifierControls:
     # A pseudo total: the filter ids of the lines it stands in for, and those it unchecked when it was checked.
     covers: tuple[str, ...] = ()
     replaced: tuple = ()
+    # Tier column ("T3", "Impl.", "Σ" …), the pseudo total it shows and whether the roll can be locked.
+    tier: object = None
+    total: object = None
+    bounds: object = None
+    tile: object = None
+    chips: list = field(default_factory=list)
 
 
 class TradeDialog:
+    """The detailed price check: every modifier with its section, the further filters and the listings below.
+    poe2_price_views builds the other views on the same search state."""
+    VIEW = "classic"
     WIDTH = 710
     MIN_VIEWPORT_HEIGHT = 520
+    # A small notice over the game takes no keyboard focus away from it.
+    TAKES_FOCUS = True
+    # "Show more listings" below the list; a small view shows only the cheapest few.
+    SHOW_MORE = True
+    # Section captions above the modifier rows; a compact view sets it False in _filters.
+    section_headings = True
+    MORE_CAPTION = ("Weitere Filter", "More filters")
     CURRENCIES = (("exalted", "Exalted Orb", "Erhabene Sphäre"),
                   ("divine", "Divine Orb", "Göttliche Sphäre"),
                   ("chaos", "Chaos Orb", "Chaossphäre"),
@@ -259,7 +289,7 @@ class TradeDialog:
               ("1month", "Gelistet: letzter Monat", "Listed: last month"),
               ("2months", "Gelistet: letzte 2 Monate", "Listed: last 2 months"))
     RARITIES = (("normal", "Normal", "Normal"), ("magic", "Magisch", "Magic"), ("rare", "Selten", "Rare"),
-                ("nonunique", "Beliebig", "Any"))
+                ("unique", "Einzigartig", "Unique"), ("nonunique", "Beliebig", "Any"))
     # Waystone properties, weapon DPS and pseudo totals come first, as in Exiled Exchange 2: each can stand in for
     # several lines below.
     SECTIONS = (("map", "Wegstein", "Waystone"), ("weapon", "Waffen-DPS", "Weapon DPS"),
@@ -279,8 +309,13 @@ class TradeDialog:
     TIERS = {"implicit": ("Impl.", "Impl."), "corrupted": ("Verd.", "Corr."), "sanctified": ("Heil.", "Sanct."),
              "pseudo": ("Σ", "Σ")}
 
-    def __init__(self, parent, listing, theme, language, px, app, card, *, guide=None, gear=None, checked=False):
+    def __init__(self, parent, listing, theme, language, px, app, card, *, guide=None, gear=None, checked=False,
+                 raw=None, selection=None):
         self.listing, self.card = listing, card
+        # The copied item text, for a view that hands the item on, and modifiers checked in a previous view.
+        self.raw = raw
+        self.selection = selection or {}
+        self.parent, self.guide = parent, guide
         # The item as imported; the website's crafting workbench takes its text.
         self.gear = gear
         self.theme, self.language, self.px, self.app = theme, language, px, app
@@ -306,7 +341,11 @@ class TradeDialog:
         self.preview_pinned = False
         self.hover_job = None
         self.filter_rows = []
-        self.show_empty = tk.BooleanVar(parent, value=bool(getattr(app, "prefs", {}).get("item_check_empty_affixes")))
+        # Every check starts folded: free affixes and further filters open on request, the listings get the room.
+        self.show_empty = tk.BooleanVar(parent, value=False)
+        self.affix_sections = None
+        self.offers = []
+        self.offer_rates = None
 
         owner = parent.winfo_toplevel()
         window = self.window = tk.Toplevel(parent)
@@ -318,7 +357,8 @@ class TradeDialog:
             window.transient(owner)
         if guide:
             window.attributes("-topmost", True)
-        window.bind("<Escape>", lambda _: window.destroy())
+        window.bind("<Escape>", lambda _: self.close())
+        window.protocol("WM_DELETE_WINDOW", self.close)
         window.bind("<Destroy>", self._on_destroy, add="+")
         window.configure(bg=colors.shell)
         self.looks = PlanLooks.of(window, colors, self.family, max(1.0, px(100) / 100),
@@ -333,10 +373,11 @@ class TradeDialog:
         self.league_draft = tk.StringVar(window)
 
         content = self.content = tk.Frame(window, bg=colors.shell)
-        header = tk.Frame(content, bg=colors.bar, padx=px(16), pady=px(9))
+        header = self.header = tk.Frame(content, bg=colors.bar, padx=px(16), pady=px(9))
         header.pack(fill="x")
-        tk.Frame(content, bg=self.looks.edge_soft(colors.bar), height=max(1, px(1))).pack(fill="x")
-        title = self._label(header, self.text("Item prüfen", "Check item"), bold=True, points=12)
+        self.header_line = tk.Frame(content, bg=self.looks.edge_soft(colors.bar), height=max(1, px(1)))
+        self.header_line.pack(fill="x")
+        title = self.window_title = self._label(header, self.text("Item prüfen", "Check item"), bold=True, points=12)
         title.configure(font=(self.heading_family, 12, "bold"))
         title.pack(side="left")
         self._league_link(header)
@@ -381,12 +422,32 @@ class TradeDialog:
         self._show(owner)
         if guide:
             guide.track_lookup_dialog(window, keep_hud_for_item_check=True)
-            focus.focus_force()
-        else:
+            if self.TAKES_FOCUS:
+                focus.focus_force()
+        elif self.TAKES_FOCUS:
             focus.focus_set()
+        track = getattr(app, "track_price_window", None)
+        if callable(track):
+            track(window)
 
     def text(self, de, en):
         return en if self.language == "en" else de
+
+    def close(self):
+        """Escape, the close button or B on a controller. A window that held the keyboard tells the Runbook, which
+        hands it back to the game the item came from."""
+        window = self.window
+        if not window.winfo_exists():
+            return
+        try:
+            focus = window.focus_get()
+        except (KeyError, tk.TclError):
+            focus = None
+        held = focus is not None and str(focus.winfo_toplevel()) == str(window)
+        window.destroy()
+        closed = getattr(self.app, "price_window_closed", None)
+        if held and callable(closed):
+            closed()
 
     def _styles(self):
         """Footer buttons under their own names; everything else takes the planner's styles."""
@@ -656,13 +717,18 @@ class TradeDialog:
             self.import_message.configure(text=self.text("Itemtext nicht erkannt. Kopiere das vollständige Item im Spiel.",
                                                            "Item text not recognized. Copy the full item in game."))
             return
-        self.listing, self.gear = listing, gear
+        self._item_changed()
+        self.listing, self.gear, self.raw = listing, gear, raw
+        self.selection = {}
         self.card = item_card(gear, self.language)
         if league := trade_league_name(listing.league):
             self.league.set(league)
         self.importbox.pack_forget()
         self._render_item()
         self.canvas.yview_moveto(0)
+
+    def _item_changed(self):
+        """A view notes the item it showed before the next one replaces it."""
 
     def load_item_text(self, raw):
         """Take an item the game just copied, as if it had been pasted, and search its price right away."""
@@ -691,11 +757,19 @@ class TradeDialog:
             child.destroy()
         self.filter_rows.clear()
         self.open_bounds = None
+        self.affix_sections = None
+        self.more_summary = None
+        self.unit_buttons = {}
+        self.price_box = self.limits = None
+        self.count = self.title_label = None
+        self.offers.clear()
         self.seen_offers = set()
         self.next_cursor = None
         self.base_values = market_trade_bases(self.listing, self.language)
         self.availability = tk.StringVar(self.window, value=self._choice_label(self.STATUSES[0]))
-        rarity = self.listing.rarity if self.listing.rarity in ("normal", "magic", "rare") else "nonunique"
+        # A unique whose name the catalogue does not know (unidentified, new in a patch) searches its base as unique.
+        rarity = {"relic": "unique"}.get(self.listing.rarity, self.listing.rarity)
+        rarity = rarity if rarity in ("normal", "magic", "rare", "unique") else "nonunique"
         self.rarity = tk.StringVar(self.window, value=self._choice_label(dict((row[0], row) for row in self.RARITIES)[rarity]))
         self.listed = tk.StringVar(self.window, value=self._choice_label(self.LISTED[0]))
         self.tolerance = tk.StringVar(self.window, value="10")
@@ -703,20 +777,27 @@ class TradeDialog:
         self.price_minimum = tk.StringVar(self.window)
         self.price_maximum = tk.StringVar(self.window)
         self.price_order = tk.StringVar(self.window, value=self.text("Günstigste zuerst", "Cheapest first"))
+        self._filter_state()
+        self._build_controls()
+        self._compose()
+        self._refresh_filters()
+        self._summarize_more_filters()
+        # Starts loading the league's exchange rates while the player picks filters.
+        self._exchange_rates(trade_league_name(self.league.get()))
+        self.tolerance.trace_add("write", self._update_tolerance)
+        for variable in (self.price_minimum, self.price_maximum, self.price_order, self.availability, self.listed,
+                         self.base_choice):
+            variable.trace_add("write", self._query_changed)
+        self.rarity.trace_add("write", self._rarity_changed)
+
+    def _compose(self):
+        """The detailed view: item and modifiers, the folded further filters, then the listings."""
         item = self._card(self.form)
         self._item_header(item.body)
         self._filters(item.body)
         self._more_filters(self._card(self.form).body)
         self._offer_panel(self._card(self.form, pady=(0, 0)).body)
         self._footer()
-        self._refresh_filters()
-        self._summarize_more_filters()
-        # Starts loading the league's exchange rates while the player picks filters.
-        self._exchange_rates(trade_league_name(self.league.get()))
-        self.tolerance.trace_add("write", self._update_tolerance)
-        for variable in (self.price_minimum, self.price_maximum, self.price_order, self.availability, self.listed):
-            variable.trace_add("write", self._query_changed)
-        self.rarity.trace_add("write", self._rarity_changed)
 
     def _choice_label(self, choice):
         return self.text(choice[1], choice[2])
@@ -730,14 +811,22 @@ class TradeDialog:
 
     def _title_color(self):
         rarity = self._rarity_key()
-        return rarity_color(rarity if rarity in ("normal", "magic", "rare") else self.listing.rarity or "normal")
+        return rarity_color(rarity if rarity in ("normal", "magic", "rare", "unique") else self.listing.rarity or "normal")
 
     def _rarity_changed(self, *_):
-        self.title_label.configure(fg=self._title_color())
+        if self.title_label is not None:
+            self.title_label.configure(fg=self._title_color())
         self._render_empty_slots()
         self._query_changed()
 
-    def _item_header(self, parent):
+    def _item_title(self):
+        card = self.card
+        title = card.base if card and card.base else self.listing.base
+        if self.listing.unique and card and card.title and card.title != title:
+            title = f"{card.title} · {title}"
+        return title
+
+    def _item_header(self, parent, *, tolerance=True, icon=46, points=16):
         px = self.px
         hero = tk.Frame(parent, bg=self.panel)
         hero.pack(fill="x", pady=(0, px(8)))
@@ -745,23 +834,23 @@ class TradeDialog:
         upper.pack(fill="x")
         upper.columnconfigure(1, weight=1)
         card = self.card
-        if card and card.icon and (art := build_icon(upper, card.icon, px(46))):
+        if card and card.icon and (art := build_icon(upper, card.icon, px(icon))):
             picture = tk.Label(upper, bg=self.field, image=art, bd=0, padx=px(3), pady=px(3),
                                highlightbackground=self.looks.edge_soft(self.field), highlightthickness=1)
             picture.image = art
             picture.grid(row=0, column=0, rowspan=2, padx=(0, px(9)))
-        title = card.base if card and card.base else self.listing.base
-        if self.listing.unique and card and card.title and card.title != title:
-            title = f"{card.title} · {title}"
-        heading = self.title_label = self._label(upper, title, points=16)
-        heading.configure(fg=self._title_color(), font=(self.heading_family, 16, "bold"))
+        heading = self.title_label = self._label(upper, self._item_title(), points=points)
+        heading.configure(fg=self._title_color(), font=(self.heading_family, points, "bold"))
         heading.grid(row=0, column=1, sticky="ew")
         self._wrap(heading)
         self._item_traits(upper)
-        # The tolerance applies to every selected modifier; it sits beside the name as in the website's price check.
-        cell = tk.Frame(upper, bg=self.panel)
-        cell.grid(row=0, column=2, sticky="e", padx=(px(12), 0))
-        self._field(self.text("Toleranz ± %", "Tolerance ± %"), self._entry(cell, self.tolerance, width=6))
+        if tolerance:
+            # The tolerance applies to every selected modifier; it sits beside the name as in the website's price
+            # check.
+            cell = tk.Frame(upper, bg=self.panel)
+            cell.grid(row=0, column=2, sticky="e", padx=(px(12), 0))
+            self._field(self.text("Toleranz ± %", "Tolerance ± %"), self._entry(cell, self.tolerance, width=6))
+        return hero
 
     def _item_traits(self, parent):
         """Rune sockets as the game draws them, with the socketed art, and the item's quality."""
@@ -797,85 +886,167 @@ class TradeDialog:
             widget.bind("<Button-1>", lambda _: self._open_traits())
 
     def _open_traits(self):
+        self._reveal_filters()
+
+    def _reveal_filters(self):
+        """Open the further filters and bring them into view: a click on sockets or quality goes there."""
+        if self.more_summary is None:
+            return
         if not self.more_shown:
             self._toggle_more_filters()
         self.window.update_idletasks()
         offset = self.more_bar.winfo_rooty() - self.body.winfo_rooty()
         self.canvas.yview_moveto(max(0.0, offset / max(1, self.body.winfo_height())))
 
+    def _filter_state(self):
+        """Base, rarity, levels, sockets, quality and item states as search state; the widgets for them appear
+        when the further filters open."""
+        if self.listing.unique:
+            # A unique is searched by its name; its rarity stays as it is.
+            self.rarity.set(self.text("Relikt", "Relic") if self.listing.rarity == "relic"
+                            else self.text("Einzigartig", "Unique"))
+        self.initial_rarity = self.rarity.get()
+        self.base_choice = tk.StringVar(self.window, value=self.base_values[0][1] if self.base_values else "")
+        self.base_field = None
+        self.detected_ranges = {}
+        detected = {"item_level": self.listing.item_level, "required_level": self.listing.required_level}
+        # Comparable listings: at least this item level, equippable no later than this item.
+        self.level_filters = self._range_vars(self.LEVELS, detected, lower=("item_level",))
+        detected = {"sockets": self.listing.sockets, "quality": self.listing.quality}
+        self.trait_filters = self._range_vars(self.TRAITS, detected, lower=("sockets", "quality"))
+        # Sanctified or fractured, only when the item says so; checked, the search keeps to that state.
+        self.state_filters = {key: tk.BooleanVar(self.window, value=True) for key, _, _ in self.STATES
+                              if key in self.listing.states and key not in CORRUPTION_STATES}
+        # A corrupted item compares with corrupted listings, any other with uncorrupted ones; checked, with both.
+        self.corrupted_item = any(state in CORRUPTION_STATES for state in self.listing.states)
+        self.both_corruptions = tk.BooleanVar(self.window, value=False)
+        self.corruption_toggle = None
+        self.more_shown = False
+        self.more_box = None
+
+    def _base_value(self):
+        labels = [label for _, label in self.base_values]
+        index = labels.index(self.base_choice.get()) if self.base_choice.get() in labels else 0
+        return self.base_values[index][0] if self.base_values else None
+
+    def _corruption_check(self, parent):
+        """"Auch verderbte" for an uncorrupted item, "Auch unverderbte" for a corrupted one; it stays in sight, as it
+        decides which listings the price compares with."""
+        label = (("Auch unverderbte", "Also uncorrupted") if self.corrupted_item else
+                 ("Auch verderbte", "Also corrupted"))
+        color = self.CORRUPTED if self.corrupted_item else self.colors.muted
+        self.corruption_toggle = ttk.Checkbutton(parent, text=self.text(*label), variable=self.both_corruptions,
+                                                 command=self._query_changed,
+                                                 style=self._check(self.panel, color, points=9,
+                                                                   bold=self.corrupted_item),
+                                                 cursor="hand2", takefocus=False)
+        return self.corruption_toggle
+
+    def _corruption_shown(self):
+        return self.corruption_toggle is not None and self.corruption_toggle.winfo_exists()
+
+    def _corruption_scope(self):
+        """"unverderbt", "verderbt" or both: which listings the price compares with."""
+        if self.both_corruptions.get():
+            return self.text("verderbt und unverderbt", "corrupted or not")
+        return self.text("verderbt", "corrupted") if self.corrupted_item else self.text("unverderbt", "uncorrupted")
+
     def _item_states(self, parent):
-        """Corrupted, sanctified or fractured, only when the item says so; checked, the search keeps to the same state."""
+        """Sanctified or fractured, only when the item says so; checked, the search keeps to the same state. The
+        corruption check stands here, too, when the view has no bar for it."""
         px, theme = self.px, self.theme
-        self.state_filters = {}
-        if not self.listing.states:
+        corruption = not self._corruption_shown()
+        if not self.state_filters and not corruption:
             return
         badges = tk.Frame(parent, bg=self.panel)
         badges.pack(fill="x", pady=(px(2), 0))
+        if corruption:
+            self._corruption_check(badges).pack(side="left", padx=(0, px(14)))
         for key, german, english in self.STATES:
-            if key not in self.listing.states:
+            if key not in self.state_filters:
                 continue
             color = (theme.accent if key == "sanctified" else self.FRACTURED if key == "fractured_item" else
                      self.CORRUPTED)
-            checked = self.state_filters[key] = tk.BooleanVar(self.window, value=True)
-            ttk.Checkbutton(badges, text=self.text(german, english), variable=checked, command=self._query_changed,
+            ttk.Checkbutton(badges, text=self.text(german, english), variable=self.state_filters[key],
+                            command=self._query_changed,
                             style=self._check(self.panel, color, points=9, bold=True), cursor="hand2",
                             takefocus=False).pack(side="left", padx=(0, px(14)))
 
-    def _more_filters(self, parent):
-        """Base, rarity, status, listing age, levels and item state stay folded, as in the website's price check."""
+    def _more_filters(self, parent, *, prices=False, tolerance=False):
+        """Base, rarity, status, listing age, levels and item state stay folded, as in the website's price check.
+        `prices` adds currency, order and price limits to the fold, `tolerance` the tolerance field; their
+        widgets appear on the first opening."""
         px = self.px
         bar = tk.Frame(parent, bg=self.panel)
         bar.pack(fill="x")
         self.more_toggle = ttk.Button(bar, command=self._toggle_more_filters, style=self._link(self.panel),
                                       cursor="hand2", takefocus=False)
         self.more_toggle.pack(side="left")
+        self._corruption_check(bar).pack(side="right", padx=(px(10), 0))
         self.more_summary = self._label(bar, color=self.colors.muted, points=9)
         self.more_summary.pack(side="left", fill="x", expand=True, padx=(px(10), 0))
         self._wrap(self.more_summary)
-        box = self.more_box = tk.Frame(parent, bg=self.panel)
         self.more_bar = bar
-        self.base_field = None
-        if len(self.base_values) > 1:
+        self.more_parent = parent
+        self.more_extras = (prices, tolerance)
+        self.more_box = None
+        self._show_more_filters(False)
+
+    def _fill_more_filters(self, box):
+        px = self.px
+        prices, tolerance = self.more_extras
+        if tolerance or (prices and len(self.base_values) > 1):
+            top = tk.Frame(box, bg=self.panel)
+            top.pack(fill="x", pady=(px(10), 0))
+            if tolerance:
+                cell = tk.Frame(top, bg=self.panel)
+                cell.pack(side="left", padx=(0, px(10)))
+                self._field(self.text("Toleranz ± %", "Tolerance ± %"), self._entry(cell, self.tolerance, width=6))
+            if len(self.base_values) > 1:
+                cell = tk.Frame(top, bg=self.panel)
+                cell.pack(side="left", fill="x", expand=True)
+                self._base_combo(cell)
+        elif len(self.base_values) > 1:
             cell = tk.Frame(box, bg=self.panel)
             cell.pack(fill="x", pady=(px(10), 0))
-            self.base_field = self._combo(cell, tuple(label for _, label in self.base_values), width=19)
-            self.base_field.current(0)
-            self._field(self.text("Basis", "Base"), self.base_field)
-            self.base_field.bind("<<ComboboxSelected>>", self._query_changed)
+            self._base_combo(cell)
         self._scope(box)
         # Levels, sockets and quality side by side; a narrow window wraps them into two rows.
         ranges = self.range_row = FlowRow(box, bg=self.panel, gap=px(10), distribute=True, max_columns=4,
                                           balance=True)
         ranges.pack(fill="x", pady=(0, px(8)))
-        self._levels(ranges)
-        self._traits(ranges)
+        self._draw_ranges(ranges, self.LEVELS, self.level_filters)
+        self._draw_ranges(ranges, self.TRAITS, self.trait_filters)
         self._item_states(box)
-        self.initial_rarity = self.rarity.get()
-        self._show_more_filters(bool(getattr(self.app, "prefs", {}).get("item_check_more_filters")))
+        if prices:
+            self._price_controls(box)
+
+    def _base_combo(self, cell):
+        self.base_field = self._combo(cell, tuple(label for _, label in self.base_values), variable=self.base_choice,
+                                      width=19)
+        self._field(self.text("Basis", "Base"), self.base_field)
 
     def _show_more_filters(self, shown):
         self.more_shown = shown
-        caption = self.text("Weitere Filter", "More filters")
+        caption = self.text(*self.MORE_CAPTION)
         self.more_toggle.configure(text=f"{caption}  {'▾' if shown else '▸'}")
         if shown:
+            if self.more_box is None:
+                self.more_box = tk.Frame(self.more_parent, bg=self.panel)
+                self._fill_more_filters(self.more_box)
             self.more_box.pack(fill="x", after=self.more_bar)
-        else:
+        elif self.more_box is not None:
             self.more_box.pack_forget()
         self._summarize_more_filters()
 
     def _toggle_more_filters(self):
         self._show_more_filters(not self.more_shown)
-        if hasattr(self.app, "save_preferences"):
-            self.app.save_preferences(item_check_more_filters=self.more_shown)
 
-    def _summarize_more_filters(self):
-        """While folded, the bar names the filters that still narrow the search."""
-        summary = getattr(self, "more_summary", None)
-        if summary is None:
-            return
+    def _more_filter_parts(self):
+        """The filters besides the modifiers that still narrow the search."""
         parts = []
-        if self.base_field and self.base_values[self.base_field.current()][0]:
-            parts.append(self.base_field.get())
+        if self._base_value():
+            parts.append(self.base_choice.get())
         if not self.listing.unique and self.rarity.get() != self.initial_rarity:
             parts.append(self.rarity.get())
         if self._choice_key(self.STATUSES, self.availability) != self.STATUSES[0][0]:
@@ -890,7 +1061,14 @@ class TradeDialog:
                     parts.append(f"{self.text(german, english)} {bounds}")
         parts.extend(self.text(german, english) for key, german, english in self.STATES
                      if key in self.state_filters and self.state_filters[key].get())
-        summary.configure(text="" if self.more_shown else " · ".join(parts))
+        return parts
+
+    def _summarize_more_filters(self):
+        """While folded, the bar names the filters that still narrow the search."""
+        summary = getattr(self, "more_summary", None)
+        if summary is None:
+            return
+        summary.configure(text="" if self.more_shown else " · ".join(self._more_filter_parts()))
 
     def _scope(self, parent):
         px = self.px
@@ -903,9 +1081,7 @@ class TradeDialog:
             cell.grid(row=0, column=column, sticky="new", padx=(0 if column == 0 else px(10), 0))
             if column == 0:
                 if self.listing.unique:
-                    # A unique is searched by its name; its rarity stays as it is.
-                    fixed = self.text("Relikt", "Relic") if self.listing.rarity == "relic" else self.text("Einzigartig", "Unique")
-                    self.rarity.set(fixed)
+                    fixed = self.rarity.get()
                     widget = self.rarity_field = self._combo(cell, (fixed,), variable=self.rarity, width=12)
                     widget.configure(state="disabled")
                 else:
@@ -922,42 +1098,39 @@ class TradeDialog:
     LEVELS = (("item_level", "Gegenstandsstufe", "Item level"),
               ("required_level", "Benötigte Stufe", "Required level"))
 
-    def _levels(self, parent):
-        """Detected item and equip levels; each range filters the search once it is turned on or edited."""
-        detected = {"item_level": self.listing.item_level, "required_level": self.listing.required_level}
-        # Comparable listings: at least this item level, equippable no later than this item.
-        self.level_filters = self._ranges(parent, self.LEVELS, detected, lower=("item_level",))
-
-    def _traits(self, parent):
-        """Rune sockets and quality: at least the item's own once turned on or edited."""
-        detected = {"sockets": self.listing.sockets, "quality": self.listing.quality}
-        self.trait_filters = self._ranges(parent, self.TRAITS, detected, lower=("sockets", "quality"))
-
-    def _ranges(self, parent, choices, detected, *, lower):
-        """A checkbox with Min and Max per choice, prefilled from the item: `lower` keys as minimum, others as
-        maximum. The caption names the item's own value in brackets. {key: (checked, minimum, maximum)}."""
-        px = self.px
+    def _range_vars(self, choices, detected, *, lower):
+        """A checked state with Min and Max per choice, prefilled from the item: `lower` keys as minimum, others as
+        maximum; each range filters the search once it is turned on or edited. {key: (checked, minimum, maximum)}."""
         filters = {}
+        self.detected_ranges.update(detected)
+        for key, _, _ in choices:
+            value = detected[key]
+            checked = tk.BooleanVar(self.window, value=False)
+            minimum = tk.StringVar(self.window, value=str(value) if value and key in lower else "")
+            maximum = tk.StringVar(self.window, value=str(value) if value and key not in lower else "")
+            for variable in (minimum, maximum):
+                variable.trace_add("write", lambda *_, checked=checked: self._level_edited(checked))
+            filters[key] = (checked, minimum, maximum)
+        return filters
+
+    def _draw_ranges(self, parent, choices, filters):
+        """A checkbox with Min and Max per choice; the caption names the item's own value in brackets."""
+        px = self.px
         for key, german, english in choices:
             tile = tk.Frame(parent, bg=self.panel)
-            value = detected[key]
+            value = self.detected_ranges.get(key)
             shown = self.text(f"{value} %", f"{value}%") if key == "quality" and value else value
             caption = self.text(german, english) + (f" ({shown})" if value else "")
-            checked = tk.BooleanVar(self.window, value=False)
+            checked, minimum, maximum = filters[key]
             ttk.Checkbutton(tile, text=caption, variable=checked, command=self._query_changed,
                             style=self._check(self.panel, points=9), cursor="hand2",
                             takefocus=False).pack(fill="x", pady=(0, px(3)))
-            minimum = tk.StringVar(self.window, value=str(value) if value and key in lower else "")
-            maximum = tk.StringVar(self.window, value=str(value) if value and key not in lower else "")
             fields = tk.Frame(tile, bg=self.panel)
             fields.pack(fill="x")
             for label, variable in (("Min", minimum), ("Max", maximum)):
                 cell = tk.Frame(fields, bg=self.panel)
                 cell.pack(side="left", padx=(0, px(6)))
                 self._field(label, self._entry(cell, variable, width=6))
-                variable.trace_add("write", lambda *_, checked=checked: self._level_edited(checked))
-            filters[key] = (checked, minimum, maximum)
-        return filters
 
     def _level_edited(self, checked):
         checked.set(True)
@@ -1013,23 +1186,55 @@ class TradeDialog:
                 self._invalidate_results()
 
 
-    def _filters(self, parent):
-        px, theme = self.px, self.theme
-        rows = market_default_filters(self.listing)
-        self._rule(parent, pady=(px(10), px(10)))
-        heading = tk.Frame(parent, bg=self.panel)
-        heading.pack(fill="x")
-        self._label(heading, self.text("Modifikatoren", "Modifiers"), bold=True).pack(side="left")
-        if not self.listing.unique:
-            Switch(heading, self.looks, self.text("Leere Affixe einblenden", "Show empty affixes"), self.show_empty,
-                   self._toggle_empty).pack(side="right")
-        self.mod_box = tk.Frame(parent, bg=self.panel)
-        self.mod_box.pack(fill="x", pady=(px(3), 0))
+    def _build_controls(self):
+        """The search state of every modifier of the item, in the order the rows list them."""
+        rows = self.item_rows = market_default_filters(self.listing)
         self.affix_details = market_affix_details(self.listing)
         self.key_rows = market_key_rows(self.listing)
         # {rune line: (rune, whether it is the rune's first line)}; the first line names the rune.
         self.rune_lines = {line: (rune, index == 0) for rune in market_runes(self.listing)
                            for index, line in enumerate(rune.lines)}
+        for row in rows:
+            self._new_controls(row, side=self._section_of(row))
+        # Computed from the item; created last, so the modifier rows keep their order. As in Exiled Exchange 2,
+        # total elemental resistance, total life and total DPS start checked and stand in for their lines.
+        preset = market_preselected_totals(self.listing)
+        for row in market_map_filters(self.listing):
+            self._new_controls(replace(row, selected=row.id in preset), side="map", tier="")
+        for row in market_weapon_filters(self.listing):
+            covers = market_dps_covers(self.listing) if row.id == "dps" else ()
+            controls = self._new_controls(replace(row, selected=row.id in preset), side="weapon", tier="",
+                                          covers=covers)
+            if controls.checked.get():
+                self._stand_in(controls)
+        for total in market_pseudo_totals(self.listing):
+            controls = self._new_controls(replace(total.row, selected=total.row.id in preset), side="pseudo",
+                                          tier="pseudo", total=total)
+            if controls.checked.get():
+                self._stand_in(controls)
+        # Opened from a smaller view: the modifiers stay as they were chosen there.
+        for controls in self.filter_rows:
+            if controls.modifier.id in self.selection:
+                controls.checked.set(self.selection[controls.modifier.id])
+
+    def selected_modifiers(self):
+        return {controls.modifier.id: controls.checked.get() for controls in self.filter_rows}
+
+    def _filters(self, parent, *, compact=False):
+        """The modifier rows by section. `compact` leaves out the heading and the section captions: the tier
+        column names each row's kind, and a view offers the free affixes in a fold of its own."""
+        px = self.px
+        self.section_headings = not compact
+        if not compact:
+            self._rule(parent, pady=(px(10), px(10)))
+            heading = tk.Frame(parent, bg=self.panel)
+            heading.pack(fill="x")
+            self._label(heading, self.text("Modifikatoren", "Modifiers"), bold=True).pack(side="left")
+            if not self.listing.unique:
+                Switch(heading, self.looks, self.text("Leere Affixe einblenden", "Show empty affixes"),
+                       self.show_empty, self._toggle_empty).pack(side="right")
+        self.mod_box = tk.Frame(parent, bg=self.panel)
+        self.mod_box.pack(fill="x", pady=(0 if compact else px(3), 0))
         self.affix_sections = {}
         for key, german, english in self.SECTIONS:
             section = tk.Frame(self.mod_box, bg=self.panel)
@@ -1038,38 +1243,26 @@ class TradeDialog:
             self._rule(section.heading, pady=(px(7), px(5)))
             self._label(section.heading, self.text(german, english).upper(), bold=True, points=8,
                         color=self.colors.muted).pack(anchor="w", pady=(0, px(2)))
-            if key != "implicit":
+            if key != "implicit" and not compact:
                 section.heading.pack(fill="x")
             section.rows = tk.Frame(section, bg=self.panel)
             section.rows.pack(fill="x")
             section.empty = tk.Frame(section, bg=self.panel)
             section.empty.pack(fill="x")
             self.affix_sections[key] = section
-        for row in rows:
-            side = self._section_of(row)
-            self._filter_row(self.affix_sections[side].rows, row, side=side)
+        computed = ("map", "weapon", "pseudo")
+        for controls in self.filter_rows:
+            if controls.side not in computed:
+                self._draw_row(controls, self.affix_sections[controls.side].rows)
         self.veiled_pools = {}
         for side in dict.fromkeys(veiled_sides(self.listing)):
             self._veiled_row(self.affix_sections[side.capitalize()].rows, side)
-        # Computed from the item; created last, so the modifier rows keep their order. As in Exiled Exchange 2,
-        # total elemental resistance, total life and total DPS start checked and stand in for their lines.
-        preset = market_preselected_totals(self.listing)
-        for row in market_map_filters(self.listing):
-            self._filter_row(self.affix_sections["map"].rows, replace(row, selected=row.id in preset), side="map",
-                             tier="")
-        for row in market_weapon_filters(self.listing):
-            covers = market_dps_covers(self.listing) if row.id == "dps" else ()
-            controls = self._filter_row(self.affix_sections["weapon"].rows, replace(row, selected=row.id in preset),
-                                        side="weapon", tier="", covers=covers)
-            if controls.checked.get():
-                self._stand_in(controls)
-        for total in market_pseudo_totals(self.listing):
-            controls = self._filter_row(self.affix_sections["pseudo"].rows,
-                                        replace(total.row, selected=total.row.id in preset),
-                                        side="pseudo", tier="pseudo", total=total)
-            if controls.checked.get():
-                self._stand_in(controls)
+        for controls in self.filter_rows:
+            if controls.side in computed:
+                self._draw_row(controls, self.affix_sections[controls.side].rows)
         self._render_empty_slots()
+        self._refresh_filters()
+        rows = self.item_rows
         # The placeholder of a hidden desecrated modifier has its own row above.
         count = market_trade_unmatched(self.listing) - len(veiled_sides(self.listing))
         if count:
@@ -1128,7 +1321,7 @@ class TradeDialog:
             section = self.affix_sections[key]
             section.pack_forget()
             if section.rows.winfo_children() or section.empty.winfo_children():
-                if key == "implicit":
+                if key == "implicit" and self.section_headings:
                     # Right below the heading the implicit needs no caption; below DPS or totals it does.
                     if above:
                         section.heading.pack(fill="x", before=section.rows)
@@ -1139,21 +1332,13 @@ class TradeDialog:
 
     def _toggle_empty(self):
         self._render_empty_slots()
-        if hasattr(self.app, "save_preferences"):
-            self.app.save_preferences(item_check_empty_affixes=self.show_empty.get())
 
-    def _render_empty_slots(self):
-        """Free prefix and suffix slots up to the chosen rarity, each ready for a modifier from the affix database."""
-        if not hasattr(self, "affix_sections"):
-            return
+    def _free_slots(self):
+        """Free prefix and suffix slots up to the chosen rarity: {side: count}, only sides with affix choices."""
         rarity = self._rarity_key()
         limit = AFFIX_LIMITS.get(rarity, 3) if rarity else 0
+        free = {}
         for side in ("Prefix", "Suffix"):
-            box = self.affix_sections[side].empty
-            for child in box.winfo_children():
-                child.destroy()
-            if not self.show_empty.get():
-                continue
             # Advanced text names each affix: a hybrid of two lines takes one slot, rarity as prefix and suffix two.
             own = market_affix_slots(self.listing, side)
             if own is None:
@@ -1161,10 +1346,28 @@ class TradeDialog:
                        + market_summed_slots(self.listing).count(side)
                        + veiled_sides(self.listing).count(side.casefold()))
             used = own + sum(controls.side == side and controls.added for controls in self.filter_rows)
-            choices = market_affix_choices(self.listing, side, self.language)
-            for _ in range(max(0, limit - used) if choices else 0):
-                self._empty_slot(box, side, choices)
+            if market_affix_choices(self.listing, side, self.language):
+                free[side] = max(0, limit - used)
+        return free
+
+    def _render_empty_slots(self):
+        """Free prefix and suffix slots up to the chosen rarity, each ready for a modifier from the affix database."""
+        if not self.affix_sections:
+            return
+        free = self._free_slots() if self.show_empty.get() else {}
+        for side in ("Prefix", "Suffix"):
+            box = self.affix_sections[side].empty
+            for child in box.winfo_children():
+                child.destroy()
+            if free.get(side):
+                choices = market_affix_choices(self.listing, side, self.language)
+                for _ in range(free[side]):
+                    self._empty_slot(box, side, choices)
         self._arrange_sections()
+        self._slots_changed()
+
+    def _slots_changed(self):
+        """A view names the free affixes in its fold."""
 
     def _empty_slot(self, parent, side, choices):
         px, theme = self.px, self.theme
@@ -1362,34 +1565,73 @@ class TradeDialog:
         if known:
             known.checked.set(True)
         else:
-            self._filter_row(self.affix_sections[side].rows, row, side=side, added=True)
+            controls = self._new_controls(row, side=side, added=True)
+            if self.affix_sections:
+                self._draw_row(controls, self.affix_sections[side].rows)
         self._render_empty_slots()
         self._query_changed()
 
     def _remove_affix(self, controls):
-        if self.open_bounds and self.open_bounds.master.master is controls.holder:
+        if self.open_bounds and self.open_bounds is controls.bounds:
             self.open_bounds = None
         self.filter_rows.remove(controls)
-        controls.holder.destroy()
+        if controls.holder is not None:
+            controls.holder.destroy()
+        for chip in controls.chips:
+            if chip.winfo_exists():
+                chip.destroy()
         self._render_empty_slots()
         self._query_changed()
 
-    def _filter_row(self, parent, row, *, side="", added=False, tier=None, total=None, covers=()):
-        """A filter row with its bounds; `total` is a pseudo total, which names its lines and stands in for them.
-        `covers` names the lines another computed filter (total DPS) stands in for."""
+    def _new_controls(self, row, *, side="", added=False, tier=None, total=None, covers=()):
+        """The search state of a modifier: checked, its bounds from the tolerance, a lockable roll. `total` is a
+        pseudo total, which names its lines and stands in for them; `covers` names the lines another computed
+        filter (total DPS) stands in for."""
+        checked = tk.BooleanVar(self.window, value=row.selected)
+        lo, hi, override = (tk.StringVar(self.window) for _ in range(3))
+        if tier is None:
+            tier = "" if added else "pseudo" if row.sources else self.affix_details.get(row.id, ("other", ""))[1]
+        controls = _ModifierControls(row, checked, lo, hi, override, side=side, added=added, tier=tier, total=total,
+                                     covers=total.covers if total else tuple(covers))
+        exact_low, exact_high = market_trade_bounds(row, 0)
+        if exact_low is not None and exact_low == exact_high:
+            controls.roll = exact_low
+        self.filter_rows.append(controls)
+        self._set_bounds(controls)
+        override.trace_add("write", lambda *_: self._update_row_tolerance(controls))
+        for value in (lo, hi):
+            value.trace_add("write", lambda *_: self._bounds_edited(controls))
+        return controls
+
+    def _checked_changed(self, controls):
+        """A row's box was clicked: a total stands in for its lines, any other row just changes the search."""
+        if controls.covers:
+            self._total_toggled(controls)
+        else:
+            self._query_changed()
+
+    def _flip(self, controls):
+        """Toggle a modifier from a chip or a table heading."""
+        controls.checked.set(not controls.checked.get())
+        self._checked_changed(controls)
+
+    def _row_text(self, row):
+        return (market_total_label(row, self.language) if row.group in ("pseudo", "weapon", "map")
+                else _display_line(row.text, self.language))
+
+    def _draw_row(self, controls, parent):
+        """A filter row: box, tier, text, the bounds button and, for an exact roll, the lock."""
         theme, px = self.theme, self.px
-        holder = tk.Frame(parent, bg=self.panel)
+        row, side, checked = controls.modifier, controls.side, controls.checked
+        holder = controls.holder = tk.Frame(parent, bg=self.panel)
         holder.pack(fill="x")
         tile = tk.Frame(holder, bg=self.panel)
         tile.pack(fill="x", pady=px(1))
-        checked = tk.BooleanVar(self.window, value=row.selected)
         rune, first = self.rune_lines.get(" ".join(row.text.split()), (None, False)) if side == "rune" else (None, False)
         art = build_icon(tile, rune.icon, self.px(22)) if rune and rune.icon else None
-        if tier is None:
-            tier = "" if added else "pseudo" if row.sources else self.affix_details.get(row.id, ("other", ""))[1]
-        toggle = self._row_start(tile, checked, tier, art, fractured=row.id.startswith("fractured."))
-        shown = (market_total_label(row, self.language) if row.group in ("pseudo", "weapon", "map")
-                 else _display_line(row.text, self.language))
+        toggle = self._row_start(tile, checked, controls.tier, art, fractured=row.id.startswith("fractured."))
+        toggle.configure(command=lambda: self._checked_changed(controls))
+        shown = self._row_text(row)
         key = row.id in self.key_rows
         cell = tk.Frame(tile, bg=self.panel) if key else tile
         caption = self._label(cell, shown)
@@ -1419,14 +1661,16 @@ class TradeDialog:
             note = self._label(tile, f"{rune.count}× {name}" if rune.count > 1 else name, color=self.colors.muted,
                                points=8)
             note.grid(row=1, column=2, sticky="ew")
-        if total:
+        total = controls.total
+        if total and self.section_headings:
             # What the total sums, e.g. "3 × +16% to all Elemental Resistances · +12% to Lightning Resistance".
+            # A compact view names a total by its Σ alone.
             parts = " · ".join((f"{factor} × " if factor > 1 else "") + _display_line(line, self.language)
                                for _, line, factor in total.sources)
             note = self._label(tile, self.text("Summe aus: ", "Sum of: ") + parts, color=self.colors.muted, points=8)
             note.grid(row=1, column=2, sticky="ew")
             self._wrap(note)
-        elif row.sources and (summed := market_summed_parts(self.listing).get(row.id)):
+        elif not total and row.sources and (summed := market_summed_parts(self.listing).get(row.id)):
             # Several affixes of one stat, which the game and GGG add up: "Präfix T2 12% … · Suffix T3 15% …".
             parts = " · ".join(" ".join(part for part in (self._part_side(section), self._part_tier(tier),
                                                           _display_line(line, self.language)) if part)
@@ -1434,23 +1678,30 @@ class TradeDialog:
             note = self._label(tile, self.text("Summe aus: ", "Sum of: ") + parts, color=self.colors.muted, points=8)
             note.grid(row=1, column=2, sticky="ew")
             self._wrap(note)
-        bounds = RoundCard(tile, self.looks, fill=self.colors.rail, ground=self.panel, padx=10, pady=9)
-        lo, hi, override = (tk.StringVar(self.window) for _ in range(3))
-        adjust = self._button(tile, "", lambda: self._toggle_bounds(bounds))
+        controls.tile = tile
+        controls.bounds = None
+        controls.inputs = []
+        controls.details = adjust = self._button(tile, "", lambda: self._toggle_bounds(controls))
         adjust.configure(width=0, image=self._caret(), compound="right", padding=(px(8), px(2)))
         adjust.grid(row=0, column=3, sticky="e", padx=(px(6), 0))
-        controls = _ModifierControls(row, checked, lo, hi, override, adjust, [], side=side, added=added, holder=holder,
-                                     covers=total.covers if total else tuple(covers))
-        self.filter_rows.append(controls)
-        if controls.covers:
-            toggle.configure(command=lambda: self._total_toggled(controls))
-        if added:
+        if controls.added:
             # Added from the affix database: no roll of this item to lock, but it can go again.
             remove = self._button(tile, "", lambda: self._remove_affix(controls))
             remove.image = hud_icon(remove, "close", px(12), self.colors.text)
             remove.configure(image=remove.image, padding=(px(6), px(4)))
             remove.grid(row=0, column=5, sticky="e", padx=(px(4), 0))
-        self._set_bounds(controls)
+        controls.lock = None
+        if controls.roll is not None and "|" not in row.id:
+            controls.lock = self._button(tile, "", lambda: self._toggle_lock(controls))
+            controls.lock.configure(padding=(px(9), px(4)))
+            controls.lock.grid(row=0, column=4, sticky="e", padx=(px(4), 0))
+        return holder
+
+    def _bounds_panel(self, controls):
+        """Min, Max and the row's own tolerance, built on the first opening: most checks never open them."""
+        px, row = self.px, controls.modifier
+        lo, hi, override = controls.minimum, controls.maximum, controls.tolerance
+        bounds = RoundCard(controls.tile, self.looks, fill=self.colors.rail, ground=self.panel, padx=10, pady=9)
         if "|" not in row.id:
             for label, variable in (("Min", lo), ("Max", hi), ("± %", override)):
                 if variable is override and not (lo.get() or hi.get()):
@@ -1460,22 +1711,13 @@ class TradeDialog:
                 entry = self._entry(cell, variable, width=7)
                 self._field(label, entry)
                 controls.inputs.append(entry)
-            exact_low, exact_high = market_trade_bounds(row, 0)
-            if exact_low is not None and exact_low == exact_high:
-                controls.roll = exact_low
-                controls.lock = self._button(tile, "", lambda: self._toggle_lock(controls))
-                controls.lock.configure(padding=(px(9), px(4)))
-                controls.lock.grid(row=0, column=4, sticky="e", padx=(px(4), 0))
             reset = self._button(bounds.body, self.text("Standard", "Default"), lambda: controls.tolerance.set(""))
             reset.pack(side="left", anchor="s")
             controls.inputs.append(reset)
         only = self._button(bounds.body, self.text("Nur diesen Mod", "Only this modifier"),
-                            lambda: self._only_filter(checked))
+                            lambda: self._only_filter(controls.checked))
         only.pack(side="left", anchor="s", padx=(px(6), 0))
-        override.trace_add("write", lambda *_: self._update_row_tolerance(controls))
-        for value in (lo, hi):
-            value.trace_add("write", lambda *_: self._bounds_edited(controls))
-        return controls
+        return bounds
 
     def _part_side(self, section):
         return {"Prefix": self.text("Präfix", "Prefix"), "Suffix": self.text("Suffix", "Suffix"),
@@ -1505,8 +1747,12 @@ class TradeDialog:
         for other in controls.replaced:
             other.checked.set(False)
 
-    def _toggle_bounds(self, bounds):
-        if self.open_bounds:
+    def _toggle_bounds(self, controls):
+        if controls.bounds is None:
+            controls.bounds = self._bounds_panel(controls)
+            self._refresh_filters()
+        bounds = controls.bounds
+        if self.open_bounds and self.open_bounds.winfo_exists():
             self.open_bounds.grid_remove()
         self.open_bounds = None if bounds is self.open_bounds else bounds
         if self.open_bounds:
@@ -1577,13 +1823,20 @@ class TradeDialog:
             self._write_bounds(controls, roll, roll)
         self._query_changed()
 
+    def _bounds_text(self, controls):
+        lower, upper = controls.minimum.get(), controls.maximum.get()
+        return lower if lower == upper else f"{lower or '…'}–{upper or '…'}"
+
     def _refresh_filters(self):
         for controls in self.filter_rows:
-            lower, upper = controls.minimum.get(), controls.maximum.get()
-            value = lower if lower == upper else f"{lower or '…'}–{upper or '…'}"
-            controls.details.configure(text=value or self.text("Optionen", "Options"))
             locked = controls.saved_bounds is not None
             checked = controls.checked.get()
+            controls.chips[:] = [chip for chip in controls.chips if chip.winfo_exists()]
+            for chip in controls.chips:
+                self._paint_chip(chip, checked)
+            if controls.details is None or not controls.details.winfo_exists():
+                continue
+            controls.details.configure(text=self._bounds_text(controls) or self.text("Optionen", "Options"))
             if lock := controls.lock:
                 # The padlock alone says it: open to fix the roll, closed while fixed.
                 symbol = "locked" if locked else "unlocked"
@@ -1595,14 +1848,64 @@ class TradeDialog:
                                state="normal" if checked else "disabled")
             for entry in controls.inputs:
                 entry.configure(state="normal" if checked and not locked else "disabled")
-        selected = sum(controls.checked.get() for controls in self.filter_rows)
-        count = f"{selected} / {len(self.filter_rows)}"
-        self.count.configure(text=f"{count} " + self.text("Mods gewählt", "mods selected"))
+        if self.count is not None:
+            selected = sum(controls.checked.get() for controls in self.filter_rows)
+            count = f"{selected} / {len(self.filter_rows)}"
+            self.count.configure(text=f"{count} " + self.text("Mods gewählt", "mods selected"))
+        self._filters_refreshed()
 
-    def _offer_panel(self, parent):
+    def _filters_refreshed(self):
+        """A view updates what names the chosen modifiers: chips, fold summaries, table headings."""
+
+    def _chip(self, parent, controls, text=None):
+        """A modifier as a small toggle: gold when it is part of the search."""
         px = self.px
-        self._label(parent, self.text("Passende Angebote", "Matching listings"), bold=True).pack(anchor="w")
-        controls = tk.Frame(parent, bg=self.panel)
+        chip = tk.Label(parent, text=text or self._row_text(controls.modifier), bd=0, padx=px(8), pady=px(2),
+                        font=(self.family, 9), cursor="hand2", highlightthickness=1)
+        chip.bind("<Button-1>", lambda _: self._flip(controls))
+        controls.chips.append(chip)
+        self._paint_chip(chip, controls.checked.get())
+        return chip
+
+    def _paint_chip(self, chip, checked):
+        if not chip.winfo_exists():
+            return
+        colors = self.colors
+        ground = ground_of(chip.master)
+        if checked:
+            chip.configure(bg=mix_color(colors.accent, ground, .78), fg=colors.text,
+                           highlightbackground=colors.accent, highlightcolor=colors.accent)
+        else:
+            chip.configure(bg=colors.field, fg=colors.muted, highlightbackground=self.looks.edge_soft(colors.field),
+                           highlightcolor=self.looks.edge_soft(colors.field))
+
+    def _offer_panel(self, parent, *, title=None, prices=True):
+        """The listings with their status line and "show more". `prices` puts currency, order and price limits
+        above them; a view without them offers these in its filter fold."""
+        px = self.px
+        if title is None:
+            title = self.text("Passende Angebote", "Matching listings")
+        if title:
+            self.offer_title = self._label(parent, title, bold=True)
+            self.offer_title.pack(anchor="w")
+        if prices:
+            self._price_controls(parent)
+        status_area = self.status_area = tk.Frame(parent, bg=self.panel)
+        status_area.pack(fill="x", pady=(px(10) if title or prices else 0, 0))
+        self.results = tk.Frame(status_area, bg=self.panel)
+        self.results.pack(fill="x")
+        self.message = self._label(status_area, self._initial_message(), color=self.colors.muted)
+        self.message.pack(fill="x")
+        self._wrap(self.message)
+        self.more = self._button(status_area, self.text("Weitere Angebote anzeigen", "Show more listings"),
+                                 lambda: self._search_offers(self.next_cursor))
+
+    def _price_controls(self, parent):
+        """Currency segments and order in one line; a chosen currency adds Min and Max price below."""
+        px = self.px
+        box = self.price_box = tk.Frame(parent, bg=self.panel)
+        box.pack(fill="x")
+        controls = tk.Frame(box, bg=self.panel)
         controls.pack(fill="x", pady=(px(9), 0))
         units = tk.Frame(controls, bg=self.panel)
         units.pack(side="left", fill="y")
@@ -1614,7 +1917,7 @@ class TradeDialog:
             segment = "start" if position == 0 else "end" if position == len(kinds) - 1 else "middle"
             button = ttk.Button(units, text=title, image=art or "", compound="image" if art else "text",
                                 command=lambda ident=ident: self._pick_currency(ident), cursor="hand2",
-                                takefocus=False, style=self._unit_style(not ident, segment),
+                                takefocus=False, style=self._unit_style(ident == self.currency, segment),
                                 padding=(px(9), px(3)) if art else (px(12), px(3)))
             button.image, button.segment = art, segment
             button.pack(side="left", fill="y")
@@ -1623,21 +1926,14 @@ class TradeDialog:
                                self.text("Teuerste zuerst", "Most expensive first")),
                     variable=self.price_order, width=17).pack(side="right")
 
-        self.limits = tk.Frame(parent, bg=self.panel)
+        self.limits = tk.Frame(box, bg=self.panel)
         for label, variable in ((self.text("Min. Preis", "Min. price"), self.price_minimum),
                                 (self.text("Max. Preis", "Max. price"), self.price_maximum)):
             cell = tk.Frame(self.limits, bg=self.panel)
             cell.pack(side="left", padx=(0, px(10)))
             self._field(label, self._entry(cell, variable))
-        status_area = self.status_area = tk.Frame(parent, bg=self.panel)
-        status_area.pack(fill="x", pady=(px(10), 0))
-        self.results = tk.Frame(status_area, bg=self.panel)
-        self.results.pack(fill="x")
-        self.message = self._label(status_area, self._initial_message(), color=self.colors.muted)
-        self.message.pack(fill="x")
-        self._wrap(self.message)
-        self.more = self._button(status_area, self.text("Weitere Angebote anzeigen", "Show more listings"),
-                                 lambda: self._search_offers(self.next_cursor))
+        if self.currency:
+            self.limits.pack(fill="x", pady=(px(8), 0))
 
     def _unit_style(self, chosen, segment):
         return self.looks.button("selected" if chosen else "card", self.panel, size=9, segment=segment)
@@ -1651,37 +1947,47 @@ class TradeDialog:
         self.currency = ident
         for key, button in self.unit_buttons.items():
             button.configure(style=self._unit_style(key == ident, button.segment))
-        if ident:
-            self.limits.pack(fill="x", before=self.status_area, pady=(self.px(8), 0))
-        else:
-            self.limits.pack_forget()
+        if self.limits is not None:
+            if ident:
+                self.limits.pack(fill="x", pady=(self.px(8), 0))
+            else:
+                self.limits.pack_forget()
         self.price_minimum.set("")
         self.price_maximum.set("")
         self._query_changed()
 
-    def _footer(self):
+    def _footer_bar(self):
         px = self.px
         self.actions.pack(side="bottom", fill="x", before=self.viewport)
         tk.Frame(self.actions, bg=self.looks.edge_soft(self.colors.bar), height=max(1, px(1))).pack(fill="x")
         footer = tk.Frame(self.actions, bg=self.colors.bar, padx=px(16), pady=px(9))
         footer.pack(fill="x")
+        return footer
+
+    def _footer(self, *, search=None, trade=None, crafter=None, count=True):
+        """Search, Trade and crafter on the right, the number of chosen modifiers on the left. A view passes
+        shorter captions; crafter=False leaves the crafter out."""
+        px = self.px
+        footer = self._footer_bar()
         padding = (px(14), px(5))
-        self.search_button = ttk.Button(footer, text=self.text("Angebote suchen", "Search listings"),
+        self.search_button = ttk.Button(footer, text=search or self.text("Angebote suchen", "Search listings"),
                                         command=self._search_offers, style="Primary.Trade.TButton", cursor="hand2",
                                         padding=padding)
         self.search_button.pack(side="right")
         if self.request_job is not None:
             self.search_button.configure(state="disabled")
-        ttk.Button(footer, text=self.text("PoE2 Trade öffnen ↗", "Open PoE2 Trade ↗"), command=self._open_trade,
+        ttk.Button(footer, text=trade or self.text("PoE2 Trade öffnen ↗", "Open PoE2 Trade ↗"), command=self._open_trade,
                    style="Outline.Trade.TButton", cursor="hand2", padding=padding).pack(side="right", padx=(0, px(8)))
         self.crafter_button = None
-        if self.gear and crafter_url(self.gear, self.language):
-            self.crafter_button = ttk.Button(footer, text=self.text("Im Crafter öffnen ↗", "Open in crafter ↗"),
+        if crafter is not False and self.gear and crafter_url(self.gear, self.language):
+            self.crafter_button = ttk.Button(footer, text=crafter or self.text("Im Crafter öffnen ↗", "Open in crafter ↗"),
                                              command=self._open_crafter, style="Outline.Trade.TButton", cursor="hand2",
                                              padding=padding)
             self.crafter_button.pack(side="right", padx=(0, px(8)))
-        self.count = self._label(footer, color=self.colors.muted)
-        self.count.pack(side="left")
+        if count:
+            self.count = self._label(footer, color=self.colors.muted)
+            self.count.pack(side="left")
+        return footer
 
     def _query_changed(self, *_):
         self._refresh_filters()
@@ -1692,11 +1998,16 @@ class TradeDialog:
         self.generation += 1
         self.next_cursor = None
         self.seen_offers.clear()
+        self.offers.clear()
         self._close_preview()
         for child in self.results.winfo_children():
             child.destroy()
         self.more.pack_forget()
         self._status(self._initial_message())
+        self._offers_changed()
+
+    def _offers_changed(self):
+        """A view updates what it derives from the listings: price, verdict, counts."""
 
     def _criteria(self):
         league = trade_league_name(self.league.get())
@@ -1709,15 +2020,17 @@ class TradeDialog:
             raise ValueError(self.text("Die Toleranz muss zwischen 0 und 100 liegen.", "Tolerance must be between 0 and 100."))
         selected = {controls.modifier.id for controls in enabled}
         bounds = {controls.modifier.id: (controls.minimum.get(), controls.maximum.get()) for controls in enabled}
-        base = self.base_values[self.base_field.current()][0] if self.base_field else None
+        base = self._base_value()
         levels = self._level_ranges()
+        corruption, uncorrupted = market_corruption_scope(self.listing, self.both_corruptions.get())
         try:
             query = market_search_payload(self.listing, selected, self.tolerance.get(), base=base,
                                           status=self._choice_key(self.STATUSES, self.availability), bounds=bounds,
                                           rarity=self._rarity_key(), listed=self._choice_key(self.LISTED, self.listed),
                                           extra=tuple(controls.modifier for controls in enabled if controls.added),
-                                          states=tuple(key for key, checked in self.state_filters.items()
-                                                       if checked.get()),
+                                          states=(*corruption, *(key for key, checked in self.state_filters.items()
+                                                                 if checked.get())),
+                                          uncorrupted=uncorrupted,
                                           currency=self.currency, minimum=self.price_minimum.get(),
                                           maximum=self.price_maximum.get(),
                                           sort="asc" if self.price_order.get() == self.text("Günstigste zuerst",
@@ -1795,6 +2108,8 @@ class TradeDialog:
         generation = self.generation
         outcome = SimpleQueue()
         rates = None if cursor else self._exchange_rates(league)
+        if cursor is None:
+            self.offer_rates = rates
         # Without rates GGG orders mixed currencies by its own, which ranked Chaos below Exalted at 1.0 launch.
         unranked = (cursor is None and rates is None and not self.currency
                     and getattr(self.app, "market", None) is not None)
@@ -1829,7 +2144,7 @@ class TradeDialog:
             outside = self._publish_offers(page, self._offer_levels(query),
                                            query["query"].get("status", {}).get("option", ""))
             self.next_cursor = page.next_cursor if page.next_cursor != cursor else None
-            if self.next_cursor:
+            if self.next_cursor and self.SHOW_MORE:
                 self.more.pack(fill="x", pady=(self.px(5), 0))
             else:
                 self.more.pack_forget()
@@ -1837,11 +2152,11 @@ class TradeDialog:
             if outside:
                 notes.append(self.text(f"{outside} Angebote liegen außerhalb der gewählten Stufen und sind ausgeblendet.",
                                        f"{outside} listings fall outside the chosen levels and are hidden."))
-            if not notes and not self.results.winfo_children():
+            if not notes and not self.offers:
                 notes.append(self.text("Die Angebote enthalten keinen lesbaren Itemtext.",
                                        "The listings contain no readable item text.") if page.offers else
                              self.text("Keine Angebote für diese Filter.", "No listings match these filters."))
-            if unranked and self.results.winfo_children():
+            if unranked and self.offers:
                 notes.append(self.text("Ohne Marktkurse für diese Liga sortiert GGG die Währungen nach eigenen Kursen.",
                                        "Without market rates for this league, GGG orders currencies by its own rates."))
             self._status(" ".join(notes))
@@ -1889,7 +2204,6 @@ class TradeDialog:
 
     def _publish_offers(self, page, levels=({}, {}), status="securable"):
         """Show new listings; returns how many fall outside the levels."""
-        px = self.px
         hidden = 0
         for offer in page.offers:
             if offer.id in self.seen_offers:
@@ -1908,42 +2222,64 @@ class TradeDialog:
             if offer.sockets:
                 gear["socketed"] = [{"name": name} if name else None for name in offer.sockets]
             card = item_card(gear, self.language)
-            self._rule(self.results, pady=(px(6), px(6)))
-            row = tk.Frame(self.results, bg=self.panel)
-            row.pack(fill="x")
-            row.columnconfigure(1, weight=1)
-            if card.icon and (art := build_icon(row, card.icon, px(36))):
-                picture = tk.Label(row, bg=self.field, image=art, bd=0, padx=px(2), pady=px(2))
-                picture.image = art
-                picture.grid(row=0, column=0, rowspan=2, padx=(0, px(10)))
-            label = ttk.Button(row, text=card.title or card.base, style=self._link(self.panel, rarity_color(card.rarity)),
-                               command=lambda row=row, card=card, offer=offer: self._inspect_offer(row, card, offer),
-                               cursor="hand2", takefocus=False)
-            label.grid(row=0, column=1, sticky="ew")
-            label.trade_card, label.trade_offer, label.trade_row = card, offer, row
-            details = [card.base] if card.base and card.base != card.title else []
-            if age := listing_age(offer.listed, self.language):
-                details.append(age)
-            if not offer.instant and status != "securable":
-                # Only a trade in person needs the seller online; Instant Buyout works either way.
-                details.append("Online" if offer.online else "Offline")
-            self._label(row, " · ".join(details), color=self.colors.muted, points=8).grid(row=1, column=1, sticky="ew")
-            amount = self._label(row, self._number(offer.amount), bold=True)
-            if art := build_icon(row, market_unit_art(offer.currency), px(19)):
-                amount.configure(image=art, compound="right", padx=px(4))
-                amount.image = art
-            else:
-                amount.configure(text=f"{self._number(offer.amount)} {offer.currency}")
-            amount.grid(row=0, column=2, rowspan=2, padx=px(8), sticky="e")
-            if offer.trade_url:
-                self._button(row, self.text("Zum Trade", "Trade"),
-                             lambda url=offer.trade_url: self._open_browser(url)).grid(row=0, column=3, rowspan=2,
-                                                                                       sticky="e")
-            for widget in (row, *row.winfo_children()):
-                widget.bind("<Enter>", lambda _, row=row, card=card, offer=offer: self._hover_offer(row, card, offer),
-                            add="+")
-                widget.bind("<Leave>", lambda _, row=row: self._leave_offer(row), add="+")
+            self.offers.append((offer, gear, card))
+            self._draw_offer(offer, gear, card, status)
+        self._offers_changed()
         return hidden
+
+    def _offer_details(self, offer, card, status):
+        details = [card.base] if card.base and card.base != card.title else []
+        if age := listing_age(offer.listed, self.language):
+            details.append(age)
+        if not offer.instant and status != "securable":
+            # Only a trade in person needs the seller online; Instant Buyout works either way.
+            details.append("Online" if offer.online else "Offline")
+        return " · ".join(details)
+
+    def _price_label(self, parent, offer, *, points=10, icon=19):
+        amount = self._label(parent, self._number(offer.amount), bold=True, points=points)
+        if art := build_icon(parent, market_unit_art(offer.currency), self.px(icon)):
+            amount.configure(image=art, compound="right", padx=self.px(4))
+            amount.image = art
+        else:
+            amount.configure(text=f"{self._number(offer.amount)} {offer.currency}")
+        return amount
+
+    def _hover_target(self, row, card, offer):
+        """Resting the mouse on a listing row shows its item card; a click on the title keeps it open."""
+        for widget in (row, *row.winfo_children()):
+            widget.bind("<Enter>", lambda _, row=row, card=card, offer=offer: self._hover_offer(row, card, offer),
+                        add="+")
+            widget.bind("<Leave>", lambda _, row=row: self._leave_offer(row), add="+")
+
+    def _draw_offer(self, offer, gear, card, status, *, parent=None, compact=False):
+        """A listing: icon, title, base and age, price and the Trade button. `compact` leaves out the button."""
+        px = self.px
+        parent = parent or self.results
+        self._rule(parent, pady=(px(6), px(6)))
+        row = tk.Frame(parent, bg=self.panel)
+        row.pack(fill="x")
+        row.columnconfigure(1, weight=1)
+        size = 28 if compact else 36
+        if card.icon and (art := build_icon(row, card.icon, px(size))):
+            picture = tk.Label(row, bg=self.field, image=art, bd=0, padx=px(2), pady=px(2))
+            picture.image = art
+            picture.grid(row=0, column=0, rowspan=2, padx=(0, px(8 if compact else 10)))
+        label = ttk.Button(row, text=card.title or card.base, style=self._link(self.panel, rarity_color(card.rarity)),
+                           command=lambda row=row, card=card, offer=offer: self._inspect_offer(row, card, offer),
+                           cursor="hand2", takefocus=False)
+        label.grid(row=0, column=1, sticky="ew")
+        label.trade_card, label.trade_offer, label.trade_row = card, offer, row
+        self._label(row, self._offer_details(offer, card, status), color=self.colors.muted,
+                    points=8).grid(row=1, column=1, sticky="ew")
+        self._price_label(row, offer).grid(row=0, column=2, rowspan=2, padx=(px(8), 0 if compact else px(8)),
+                                           sticky="e")
+        if offer.trade_url and not compact:
+            self._button(row, self.text("Zum Trade", "Trade"),
+                         lambda url=offer.trade_url: self._open_browser(url)).grid(row=0, column=3, rowspan=2,
+                                                                                   sticky="e")
+        self._hover_target(row, card, offer)
+        return row
 
     def _inspect_hovered(self, _):
         widget = self.window.winfo_containing(*self.window.winfo_pointerxy())

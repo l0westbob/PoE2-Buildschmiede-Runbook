@@ -13,6 +13,7 @@ from tkinter import ttk
 import server
 from poe2_affix_ui import AffixBrowser, render_affix_tip, render_affix_tool
 from poe2_build_art import build_icon
+from poe2_campaign_bonuses import CAMPAIGN_BONUS_PAGE, CAMPAIGN_BONUSES
 from poe2_companion_ui import build_class_photo, build_classes, build_entry_class
 from poe2_crafting_helper import render_craft_helper
 from poe2_endgame_atlas_ui import ATLAS_TABS
@@ -40,6 +41,7 @@ from poe2_overlay_lookup import (
     search_filter_selected, shortcut_entries, toggle_search_filter, warm_search_catalogue,
 )
 from poe2_overlay_theme_art import mix_color
+from poe2_pob_converter_ui import POB_CONVERTER, render_pob_converter
 from poe2_r18_features import TERM_CATALOG, term_aliases, term_key, term_labels
 from poe2_regex_ui import render_regex
 from poe2_respec import render_respec
@@ -294,6 +296,8 @@ class LookupViewMixin:
             act, area = self.lookup_choice
             name = CATALOG.get("areas", {}).get(area, {}).get(language, area)
             return ("campaign", act, area), name
+        if self.campaign_bonuses_open:
+            return ("lookup", "campaign", CAMPAIGN_BONUS_PAGE), display_label(CAMPAIGN_BONUSES, language)
         if category == "faq" and self.lookup_subcategory in FAQ_TOPICS:
             topic = self.lookup_subcategory
             return ("lookup", "faq", topic), display_label(FAQ_TOPICS[topic][0], language)
@@ -662,6 +666,8 @@ class LookupViewMixin:
                 return display_label(MARKET_TYPES[self.market_type], language)
             if self.lookup_query:
                 return f"“{self.lookup_query}”" if english else f"„{self.lookup_query}“"
+            if self.campaign_bonuses_open:
+                return display_label(CAMPAIGN_BONUSES, language)
             if self.lookup_category in CATEGORIES:
                 return display_label(CATEGORIES[self.lookup_category], language)
         elif section == "boss":
@@ -964,6 +970,10 @@ class LookupViewMixin:
                 if category != "faq" or key in faq_topics:
                     yield menu(("lookup", category, key), names, parent=labels)
         yield menu(("lookup", "constructs"), CATEGORIES["constructs"], "Konstrukt-Karten")
+        yield menu(("lookup", "campaign", CAMPAIGN_BONUS_PAGE), CAMPAIGN_BONUSES,
+                   "Permanente Belohnungen", "Kampagnenbelohnungen", "Questbelohnungen", "Skillpunkte",
+                   "Waffenset-Punkte", "Weapon set points", "Wille", "Spirit", "Widerstände", "Resistances",
+                   "Campaign rewards", "Permanent rewards", "Quest rewards")
         yield menu(("league-lexicon",), ("Liga-Mechaniken", "Liga-Mechaniken", "League mechanics"), "Lexikon Liga", "Lexicon league")
 
         for page, (labels, _) in ATLAS_TABS.items():
@@ -1041,6 +1051,9 @@ class LookupViewMixin:
         if self.campaign_book_open:
             self._render_campaign_book(parent, index, language)
             return
+        if self.campaign_bonuses_open:
+            self._render_campaign_bonuses(parent, state, index, language)
+            return
         if self.lookup_category == "wayfinder":
             self._render_wayfinder_detail(parent, self.lookup_subcategory, language)
             return
@@ -1075,6 +1088,9 @@ class LookupViewMixin:
                 return
             if entry.target == "crafting-helper":
                 render_craft_helper(self, parent)
+                return
+            if entry.target == POB_CONVERTER:
+                render_pob_converter(self, parent)
                 return
             if entry.category == "faq":
                 self._render_faq(parent, entry, language)
@@ -1441,10 +1457,13 @@ class LookupViewMixin:
 
     def _faq_tiles(self, language):
         topics = self._available_faq_topics(language)
-        return (
-            (display_label(names, language), icon, tone, lambda topic=topic: self._set_lookup("faq", subcategory=topic))
-            for topic, (names, icon, tone) in FAQ_TOPICS.items() if topic in topics
-        )
+        tiles = [(display_label(names, language), icon, tone,
+                  lambda topic=topic: self._set_lookup("faq", subcategory=topic))
+                 for topic, (names, icon, tone) in FAQ_TOPICS.items() if topic in topics]
+        # Where the skill points and other lasting rewards of the campaign are: one list, each row to its area.
+        tiles.append((display_label(CAMPAIGN_BONUSES, language), "passive", FAQ_TOPICS["campaign"][2],
+                      lambda: self._set_lookup("campaign", subcategory=CAMPAIGN_BONUS_PAGE)))
+        return tiles
 
     def _lookup_tiles(self, parent, tiles, *, columns=3):
         """Large start tiles in the look of the Builds & Knowledge cards: soft edge, text ink, accent symbol."""
@@ -1762,6 +1781,16 @@ class LookupViewMixin:
         if faq["id"] == "loot-craft-sell" and self.allows("crafting"):
             title = "Crafting Helper" if english else "Crafting-Helfer"
             return title, action(lambda: self._pick_lookup(make("tools", title, "crafting-helper")), "tools")
+        if faq["id"] == "quest-bonus-refund":
+            return (display_label(CAMPAIGN_BONUSES, language),
+                    action(lambda: self._set_lookup("campaign", subcategory=CAMPAIGN_BONUS_PAGE), "passive"))
+        if target["path"].startswith("/kampagne/"):
+            # A website campaign page such as /kampagne/volcanic-warrens/ is the same area in the Runbook.
+            slug = target["path"].strip("/").partition("/")[2].split("/")[0]
+            area = zone_key(slug.replace("-", " "))
+            if act := self._link_data()[1].get(area):
+                name = CATALOG.get("areas", {}).get(area, {}).get(language, area.title())
+                return name, action(lambda: self._show_lookup_area((act, area)), "quest")
         return None
 
     def lookup_badge_color(self, entry, accent=None):
