@@ -40,7 +40,8 @@ from plattform import (CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_PIXELS, cl
                         clipboard_image_png, game_boss_header_region, game_panel_header_height, is_poe2_window,
                         panel_bitmap)
 from poe2_hotkeys import (HIDEOUT_ACTION, HIDEOUT_COMMAND, ITEM_CHECK_ACTION, ITEM_COPY_ACTION, ITEM_COPY_WAIT,
-                          HideoutHotkey, HotkeyRegistrationError, KEYPAD_ENTER, SYMBOL_KEY)
+                          HideoutHotkey, HotkeyRegistrationError, KEYPAD_ENTER, PRICE_CLOSE_ACTION, PRICE_CLOSE_KEY,
+                          SYMBOL_KEY)
 from poe2_overlay_version import APP_NAME, BUILD, BUILD_LABEL, running_guide_build
 
 FRAMEWORKS = "/System/Library/Frameworks/{0}.framework/{0}"
@@ -77,6 +78,8 @@ GAME_BUNDLE = "com.ggg.pathofexile2"  # the native client's bundle identifier, i
 KEY_GAP = .008  # seconds between two key events of a chat command
 COPY_KEY_GAP = .03  # the game reads a modifier as let go if its key follows at once
 COPY_RETRY = .45  # seconds the game gets to copy before the keys are sent once more
+GAME_FRONT_WAIT = .5  # seconds the game gets to come forward for an item check from a price window
+GAME_FRONT_SETTLE = .05  # seconds the game gets after it came forward, before it is sent keys
 CHAT_OPENS = .03  # seconds the chat gets to open
 HOTKEY_PAUSE = .5  # seconds one of the guide's hotkeys stays off after the guide typed its key
 WINDOWS_ON_SCREEN = 1 | 16  # kCGWindowListOptionOnScreenOnly, kCGWindowListExcludeDesktopElements
@@ -687,7 +690,10 @@ def leave_dock():
 
 class MacOverlay:
     color_key = False  # AppKit has no colour key for Tk windows: opaque HUD, input switched by the pointer
+    controller_hotkeys = False  # not yet: controller combinations stay saved but unused (GameController reads them)
     game_chat_hotkey = True  # macOS asks for the accessibility permission when the first key is due
+    price_close_active = False  # a price window is open: Escape in game closes it, see set_price_close
+    last_game = None  # process id of the game the last item check copied from
     game_panel_detection = False  # set in __init__ by what this macOS offers
     controller_panel_detection = False
     boss_fight_detection = False
@@ -719,9 +725,11 @@ class MacOverlay:
         self.typing_asked = False  # macOS was asked once to let the guide send keys
         self.item_copy_ready = threading.Event()
         self.hideout = HideoutHotkey(self._front_game, self._keys_released, self._send_hideout)
-        self.item_copy = HideoutHotkey(self._front_game, self._keys_released, self._copy_game_item,
+        self.item_copy = HideoutHotkey(self._item_copy_target, self._keys_released, self._copy_game_item,
                                        self.item_copy_ready, ITEM_COPY_WAIT)
-        self.copy_check = None  # (game, clipboard count before, time of the second try)
+        self.copy_due = None  # (game, deadline): the copy waits until the game came forward
+        self.copy_check = None  # (game, clipboard count before, end of this try, second try)
+        self.close_key = None  # (EventHotKeyRef, hot key id) of Escape while a price window is open, () if taken
         quartz = _framework("CoreGraphics")
         self.boss_fight_detection = all(hasattr(quartz, name) for name in (
             "CGWindowListCreateImage", "CGWindowListCopyWindowInfo", "CGPreflightScreenCaptureAccess"))
@@ -1294,8 +1302,17 @@ class MacOverlay:
     def allow_item_copy(self):
         self.item_copy_ready.set()
 
+    def set_price_close(self, active):
+        self.price_close_active = bool(active)
+
+    def return_to_game(self):
+        """The price window of an item from the game closed while it held the keyboard: the game takes it back.
+        Only while the guide has the keyboard, never away from another program."""
+        if self.last_game and self._own_front():
+            self._activate(self.last_game)
+
     def item_copy_busy(self):
-        return self.item_copy.pending is not None or self.copy_check is not None
+        return self.item_copy.pending is not None or self.copy_due is not None or self.copy_check is not None
 
     # Input --------------------------------------------------------------------------------
     #
@@ -1434,14 +1451,35 @@ class MacOverlay:
         own = {state["applied"][0] for state in self.windows.values() if state["applied"]}
         if visible > windows_before or (key and key not in own):
             return  # the button opened a window that takes over
-        game = send(_class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:",
-                    self.previous_app, arguments=(c.c_int,))
-        if not game:
-            return
-        if send(application, "respondsToSelector:", _selector("yieldActivationToApplication:"),
-                result=c.c_bool, arguments=(c.c_void_p,)):
-            send(application, "yieldActivationToApplication:", game, result=None, arguments=(c.c_void_p,))
-        send(game, "activateWithOptions:", 0, result=c.c_bool, arguments=(c.c_ulong,))
+        self._activate(self.previous_app)
+
+    @staticmethod
+    def _own_front():
+        """True while the guide is the application in front."""
+        with _pool():
+            return send(_application(), "isActive", result=c.c_bool)
+
+    @staticmethod
+    def _running(pid):
+        """True while an application with this process id runs."""
+        with _pool():
+            target = send(_class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", pid,
+                          arguments=(c.c_int,))
+            return bool(target) and not send(target, "isTerminated", result=c.c_bool)
+
+    def _activate(self, pid):
+        """Hand the keyboard from the guide to the application with this process id; False if it is gone."""
+        if not self._running(pid):
+            return False
+        with _pool():
+            target = send(_class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", pid,
+                          arguments=(c.c_int,))
+            application = _application()
+            if send(application, "respondsToSelector:", _selector("yieldActivationToApplication:"),
+                    result=c.c_bool, arguments=(c.c_void_p,)):
+                send(application, "yieldActivationToApplication:", target, result=None, arguments=(c.c_void_p,))
+            send(target, "activateWithOptions:", 0, result=c.c_bool, arguments=(c.c_ulong,))
+        return True
 
     # Global hotkeys -----------------------------------------------------------------------
     #
@@ -1479,9 +1517,10 @@ class MacOverlay:
             hotkey = EventHotKeyID()
             # kEventParamDirectObject as typeEventHotKeyID
             if parameter(event, _four_chars("----"), _four_chars("hkid"), None, c.sizeof(hotkey), None,
-                         c.byref(hotkey)) == 0:
-                action = self.hotkey_actions.get(hotkey.id)
-                if action is not None and hotkey.signature == _four_chars("BSRB"):
+                         c.byref(hotkey)) == 0 and hotkey.signature == _four_chars("BSRB"):
+                if self.close_key and hotkey.id == self.close_key[1]:
+                    self.queue.put(PRICE_CLOSE_ACTION)
+                elif (action := self.hotkey_actions.get(hotkey.id)) is not None:
                     code = next((key[0] for key, (_, ident) in self.hotkeys.items() if ident == hotkey.id), None)
                     self._hotkey_action(action, code)
         except Exception:
@@ -1496,7 +1535,7 @@ class MacOverlay:
         if action == HIDEOUT_ACTION:
             if self._front_game() and self._typing_allowed():
                 self.hideout.press(code)
-        elif (action == ITEM_CHECK_ACTION and self._front_game() and self._typing_allowed()
+        elif (action == ITEM_CHECK_ACTION and self._item_copy_target() and self._typing_allowed()
               and self.item_copy.press(code)):
             # In game the item under the mouse comes along: the guide notes the clipboard, then the game copies.
             self.queue.put(ITEM_COPY_ACTION)
@@ -1517,6 +1556,16 @@ class MacOverlay:
             if front and (_text(send(front, "bundleIdentifier")).casefold() == GAME_BUNDLE
                           or is_poe2_window(_text(send(front, "localizedName")))):
                 return send(front, "processIdentifier", result=c.c_int) or None
+        return None
+
+    def _item_copy_target(self):
+        """The game the item check copies from: the one in front, or, while its price window holds the keyboard,
+        the game the last item came from. The copy then brings the game forward first."""
+        if target := self._front_game():
+            return target
+        game = self.last_game
+        if game and self.price_close_active and self._own_front() and self._running(game):
+            return game
         return None
 
     def _typing_allowed(self):
@@ -1575,12 +1624,22 @@ class MacOverlay:
     def _send_hideout(self, target):
         self._type(target, chat_strokes(HIDEOUT_COMMAND, keyboard_layout()), KEY_GAP)
 
-    def _copy_game_item(self, target, again=True):
-        """Cmd+C to the game in front, which copies the item under the mouse; once more if nothing was copied."""
+    def _copy_game_item(self, target):
+        """Cmd+C to the game, which copies the item under the mouse; _serve_game_keys tries once more if nothing was
+        copied. A game behind its own price window comes forward first and gets the keys then."""
+        self.copy_due = self.copy_check = None
+        if self._front_game() != target:
+            if self._own_front() and self._activate(target):
+                self.copy_due = target, time.monotonic() + GAME_FRONT_WAIT
+            return
         before = self.clipboard_sequence()
+        if self._send_copy(target):
+            self.last_game = target
+            self.copy_check = target, before, time.monotonic() + COPY_RETRY, False
+
+    def _send_copy(self, target):
         letter = keyboard_layout().get("c", (ANSI_KEYS["c"], 0))[0]
-        sent = self._type(target, [(letter, COMMAND_KEY, None)], COPY_KEY_GAP)
-        self.copy_check = (target, before, time.monotonic() + COPY_RETRY) if sent and again else None
+        return self._type(target, [(letter, COMMAND_KEY, None)], COPY_KEY_GAP)
 
     def _serve_game_keys(self):
         actions = self.hotkey_actions.values()
@@ -1589,15 +1648,42 @@ class MacOverlay:
                 hotkey.poll()
             else:
                 hotkey.pending = None
+        if self.copy_due is not None:
+            target, deadline = self.copy_due
+            if self._front_game() == target:
+                time.sleep(GAME_FRONT_SETTLE)
+                self._copy_game_item(target)
+            elif time.monotonic() >= deadline:
+                self.copy_due = None
         if self.copy_check is not None:
-            target, before, due = self.copy_check
-            if self.clipboard_sequence() != before:
+            target, before, due, retried = self.copy_check
+            if self.clipboard_sequence() != before or retried and time.monotonic() >= due:
                 self.copy_check = None
             elif time.monotonic() >= due:
-                self._copy_game_item(target, again=False)
+                # The game missed the copy, for example during a frame hitch: one more try, and the guide waits as
+                # long again for it.
+                self.copy_check = target, before, time.monotonic() + COPY_RETRY, True
+                self._send_copy(target)
+        self._sync_price_close()
         if self.hotkeys_resume is not None and time.monotonic() >= self.hotkeys_resume:
             self.hotkeys_resume = None
             self._apply_hotkeys(self.hotkey_bindings)
+
+    def _sync_price_close(self):
+        """Take Escape while a price window is open and the game is in front: it closes the window and the game does
+        not see it. In the guide's own windows Tk takes Escape, so a field or a dropdown closes first."""
+        wanted = (self.price_close_active and bool(self._handler_reference.value)
+                  and (0, PRICE_CLOSE_KEY) not in self.hotkey_bindings.values() and self._front_game() is not None)
+        if wanted and self.close_key is None:
+            # Carbon delivers a press only: an Escape held from before does not count.
+            self.close_key = self._register(mac_hotkey(0, PRICE_CLOSE_KEY, {})) or ()
+        elif not wanted and self.close_key is not None:
+            if self.close_key:
+                self._unregister(self.close_key[0])
+            self.close_key = None
+
+    def controller_buttons(self):
+        return None  # see controller_hotkeys
 
     def _register(self, key):
         """(EventHotKeyRef, hot key id) of a newly registered (key code, modifiers), None if it is taken."""
@@ -1666,6 +1752,9 @@ class MacOverlay:
         for reference, _ in self.hotkeys.values():
             self._unregister(reference)
         self.hotkeys.clear()
+        if self.close_key:
+            self._unregister(self.close_key[0])
+        self.close_key = None
         if self._handler_reference.value:
             _bind(_framework("Carbon"), "RemoveEventHandler", c.c_int32, c.c_void_p)(self._handler_reference)
             self._handler_reference = c.c_void_p()
