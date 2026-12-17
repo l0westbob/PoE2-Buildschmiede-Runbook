@@ -1,6 +1,7 @@
 """Focus routes for the open Act 4 island campaign."""
 
 from poe2_focus_steps import step
+from poe2_second_character import SKIPPED_CHECKS
 
 
 BOAT_CHARTER = "run:a4-boat"
@@ -214,9 +215,9 @@ AREA_STEPS = {
              "Follow the rock walls from the Waypoint to Volcanic Warrens.", to="Volcanic Warrens"),
     ),
     "volcanic warrens": (
-        step("Folge den breiten Gängen zu Krutog, Herrscher der Kin. Besiege ihn und erledige danach ein markiertes Questziel auf der Insel.",
-             "Folge den breiten Gängen zu Krutog, Lord of Kin. Besiege ihn und erledige danach ein markiertes Questziel auf der Insel.",
-             "Follow the wide passages to Krutog, Lord of Kin. Defeat him and finish any marked quest objective on the island.",
+        step("Folge den breiten Gängen zu Krutog, Herrscher der Kin, und besiege ihn. Öffne danach Matikis Käfig im Thronsaal, er ist leicht zu übersehen. Ohne Matiki bleibt das Auge von Hinekora verschlossen.",
+             "Folge den breiten Gängen zu Krutog, Lord of Kin, und besiege ihn. Öffne danach Matikis Käfig im Thronsaal, er ist leicht zu übersehen. Ohne Matiki bleibt das Eye of Hinekora verschlossen.",
+             "Follow the wide passages to Krutog, Lord of Kin, and defeat him. Then open Matiki's cage in the throne room, it is easy to miss. Without Matiki the Eye of Hinekora stays locked.",
              check=KRUTOG, blocks_exit=True),
         RETURN_TO_KINGSMARCH,
     ),
@@ -340,9 +341,10 @@ AREA_STEPS = {
 }
 
 ACT_FOUR_ZONES = set(AREA_STEPS) | {"kingsmarch", "journey's end", "ngakanu"}
-ISLAND_CHECKS = frozenset(
+# Account unlocks of second character mode are no island progress: the alt still needs the Boat Charter.
+ISLAND_CHECKS = (frozenset(
     item.check for steps in AREA_STEPS.values() for item in steps if item.check
-) | {HARTLIN, VERISIUM_SPIKES, OMNIPHOBIA, TUJEN_REWARD, SHARK_BLESSING, PEARL_REWARD, RUNE_ANVIL}
+) | {HARTLIN, VERISIUM_SPIKES, OMNIPHOBIA, TUJEN_REWARD, SHARK_BLESSING, PEARL_REWARD, RUNE_ANVIL}) - SKIPPED_CHECKS
 RETURN_AFTER_LOCAL_OBJECTIVES = {
     "isle of kin": (KRUTOG,),
     "kedge bay": (OMNIPHOBIA, TUJEN_REWARD),

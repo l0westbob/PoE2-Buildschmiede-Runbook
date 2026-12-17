@@ -22,12 +22,15 @@ from poe2_lexicon import NODE_KINDS, catalogue, display_stats, lexicon_prose, pu
 from poe2_lexicon_explain import currencies, currency_names, node_copy, term_summary
 from poe2_overlay_lookup import catalogue_entries, faq_entry, make, published_terms
 from poe2_r18_features import PALETTE, TERM_CATALOG, term_key, term_labels, term_matches
+from poe2_term_cards import gem_card, term_card
 from poe2_website_content import LANGUAGES, localized_text
 
 POLL_MS = 120
 DELAY_MS = 400
 LINK_GRACE_MS = 480  # a link tooltip stays while the pointer moves from the name onto it
 MAX_WIDTH = 340
+# The website's game card (guide-v15.css, [data-object-layout=game]) inside the item window colours of poe2_item_frame.
+GAME_CARD = {"tags": "#a6a095", "label": "#b4ad9e", "value": "#e8e3f0", "description": "#c9b98f", "mod": "#8888ff"}
 
 
 # Names that are ordinary words more often than game terms in the guide texts. Full names
@@ -248,6 +251,9 @@ def tooltip_terms(lexicon, language, *, include_ids=False):
     exact = {}
     ignored = AMBIGUOUS_NAMES["*"] | (set() if language == "en" else AMBIGUOUS_NAMES["de"])
     for ident, entry in (lexicon or {}).items():
+        # Map and boss names (Forge, Port, Spring) are ordinary words; they link only through their own entries.
+        if entry.get("section") == "maps":
+            continue
         article = _article(entry, language)
         if not article:
             continue
@@ -347,6 +353,7 @@ class TermTooltips:
         self.index = {}
         self.exact = {}
         self.grace = 0
+        self.card_cache = {}
 
     # Registration from pack_message -----------------------------------------------------
 
@@ -362,7 +369,27 @@ class TermTooltips:
         if lexicon is not self.lexicon or language != self.language:
             self.lexicon, self.language = lexicon, language
             self.index, self.exact = tooltip_terms(lexicon, language, include_ids=True)
+            self.card_cache.clear()
         return self.index
+
+    def card_for(self, source):
+        """The client's game card for a gem or glossary target, as the website shows it; None for other tooltips."""
+        if not source or source[0] not in ("gem", "term"):
+            return None
+        language = self.app.language
+        key = (*source, language)
+        if key not in self.card_cache:
+            kind, ident = source
+            if kind == "gem":
+                card = gem_card(ident, gem_record(ident), language)
+            else:
+                row = (self.app.website_lexicon() or {}).get(ident) or {}
+                titles = row.get("title", {})
+                term = TERM_CATALOG.get(ident, {})
+                names = [name for name in (titles.get("en"), titles.get("hybrid"), *term_labels(term, "en")) if name]
+                card = term_card(names, row.get("role") or term.get("role"), language)
+            self.card_cache[key] = card
+        return self.card_cache[key]
 
     def lookup(self, phrase):
         article = self._entries().get(term_key(phrase))
@@ -599,8 +626,9 @@ class TermTooltips:
                 if phrase:
                     entry = self.campaign_entry(phrase, getattr(canvas, "term_refs", {}))
                     if entry:
-                        title, summary, _, art = entry
-                        return canvas, phrase, (title, summary, None, art), None
+                        title, summary, ident, art = entry
+                        # No link, but the glossary entry may carry the client's game card.
+                        return canvas, phrase, (title, summary, None, art, ("term", ident)), None
         return None
 
     def link_entry(self, guide, target, *, with_art=False):
@@ -702,6 +730,7 @@ class TermTooltips:
         window.body_label = tk.Label(frame, anchor="w", justify="left")
         window.action_label = tk.Label(frame, anchor="w")
         window.frame = frame
+        window.card = None
         window.link_target = None
         for widget in (window, frame, window.title_label, window.body_label, window.action_label):
             widget.bind("<ButtonRelease-1>", lambda event: self.open_link())
@@ -720,14 +749,9 @@ class TermTooltips:
         link = (target,) if target else ()
         icon_ref = entry[3] if len(entry) > 3 else ""
         app = self.app
-        layout = app.current.layout
         if self.window is None or not self.window.winfo_exists():
             self.window = self._build()
         window = self.window
-        theme = app.theme
-        family = app.theme_font()
-        window.configure(bg=theme.edge, padx=1, pady=1)
-        window.frame.configure(bg=theme.control)
         if target and not icon_ref:
             kind, ident = target
             if kind == "gem":
@@ -736,6 +760,25 @@ class TermTooltips:
                 icon_ref = tooltip_art_ref({}, node_id=ident)
             elif kind == "term":
                 icon_ref = tooltip_art_ref((app.website_lexicon() or {}).get(ident, {}))
+        card = self.card_for(entry[4] if len(entry) > 4 else target)
+        if window.card is not None:
+            window.card.destroy()
+            window.card = None
+        if card:
+            window.frame.pack_forget()
+            self._fill_card(window, card, icon_ref, link)
+        else:
+            window.frame.pack(fill="both", expand=True)
+            self._fill_plain(window, title, summary, icon_ref, link)
+        self._place(window, x, y, anchor, link)
+
+    def _fill_plain(self, window, title, summary, icon_ref, link):
+        app = self.app
+        layout = app.current.layout
+        theme = app.theme
+        family = app.theme_font()
+        window.configure(bg=theme.edge, padx=1, pady=1)
+        window.frame.configure(bg=theme.control)
         window.icon = build_icon(window, icon_ref, layout.px(26)) if icon_ref else None
         window.title_label.configure(text=title, bg=theme.control, fg=theme.accent,
                                      image=window.icon or "", padx=layout.px(3) if window.icon else 0,
@@ -763,6 +806,91 @@ class TermTooltips:
         window.link_target = link[0] if link else None
         for widget in (window, window.frame, window.title_label, window.body_label):
             widget.configure(cursor="hand2" if link else "")
+
+    def _fill_card(self, window, card, icon_ref, link):
+        """The client's game card in the look of the website and the planner's item window: framed header in the gem
+        or unique art, centred tags, level and properties, the description and the values under thin gold rules."""
+        from poe2_item_frame import CARD, ItemHeader, fontin_installed, game_family, separator
+
+        app = self.app
+        px = app.current.layout.px
+        width = px(MAX_WIDTH)
+        window.configure(bg=CARD["border"], padx=1, pady=1)
+        holder = window.card = tk.Frame(window, bg=CARD["window"])
+        holder.pack(fill="both", expand=True)
+        holder.columnconfigure(0, weight=1)
+        family = game_family(holder)
+        fontin = fontin_installed(holder)
+        theme_family = app.theme_font()
+
+        def face(size, *, style="normal"):
+            return (family, -px(size + 5), style) if fontin else (theme_family, size, style)
+
+        title_font = (family, -px(17)) if family else (theme_family, 12, "bold")
+        base_font = (family, -px(13)) if family else (theme_family, 9)
+        header = ItemHeader(holder, "unique" if card.kind == "unique" else "gem", card.title, card.subtitle, px=px,
+                            title_font=title_font, base_font=base_font)
+        header.configure(width=width)
+        header.grid(row=0, column=0, sticky="ew")
+        body = tk.Frame(holder, bg=CARD["window"], padx=px(12), pady=px(5))
+        body.grid(row=1, column=0, sticky="ew")
+        widgets = [holder, header, body]
+
+        def text(parent, value, color, size=10, style="normal"):
+            label = tk.Label(parent, text=value, fg=color, bg=CARD["window"], font=face(size, style=style), bd=0,
+                             justify="center", anchor="center", wraplength=width - px(24))
+            widgets.append(label)
+            return label
+
+        def pair(name, value):
+            row = tk.Frame(body, bg=CARD["window"])
+            row.pack()
+            widgets.append(row)
+            text(row, name, GAME_CARD["label"]).pack(side="left")
+            text(row, value, GAME_CARD["value"]).pack(side="left", padx=(px(3), 0))
+
+        art_size = px(72) if card.kind == "unique" else px(48)
+        icon_ref = icon_ref or (item_art_ref(card.english) if card.kind == "unique" else "")
+        window.icon = build_icon(window, icon_ref, art_size) if icon_ref else None
+        if window.icon:
+            art = tk.Label(body, image=window.icon, bg=CARD["window"], bd=0)
+            art.pack(pady=(px(2), px(3)))
+            widgets.append(art)
+        filled = False
+        if card.tags:
+            text(body, card.tags, GAME_CARD["tags"]).pack(fill="x")
+            filled = True
+        if card.tier:
+            pair("Stufe:" if app.language != "en" else "Level:", f"1 · T{card.tier}")
+            filled = True
+        for name, value in card.properties:
+            pair(f"{name}:", value)
+            filled = True
+        if card.description:
+            if filled:
+                separator(body, px).pack(fill="x", pady=(px(3), px(1)))
+            text(body, card.description, GAME_CARD["description"]).pack(fill="x")
+            filled = True
+        if card.lines:
+            if filled:
+                separator(body, px).pack(fill="x", pady=(px(3), px(1)))
+            for line in card.lines:
+                text(body, line, GAME_CARD["mod"]).pack(fill="x")
+        if link:
+            action = "Open glossary entry" if app.language == "en" else "Im Lexikon öffnen"
+            footer = tk.Label(holder, text=action, fg=app.theme.accent, bg=CARD["window"], cursor="hand2",
+                              font=(theme_family, 9, "underline"))
+            footer.grid(row=2, column=0, pady=(0, px(6)))
+            widgets.append(footer)
+        window.link_target = link[0] if link else None
+        for widget in widgets:
+            widget.bind("<ButtonRelease-1>", lambda event: self.open_link())
+            if link:
+                widget.configure(cursor="hand2")
+
+    def _place(self, window, x, y, anchor, link):
+        app = self.app
+        layout = app.current.layout
         window.update_idletasks()
         width, height = window.winfo_reqwidth(), window.winfo_reqheight()
         native = app.native

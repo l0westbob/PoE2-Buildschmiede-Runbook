@@ -211,9 +211,11 @@ def pob_plan(raw, name=""):
     if (element := root.find("Items")) is not None:
         items = {item.get("id"): gear for item in element.findall("Item") if item.get("id") and (gear := _pob_item(item))}
         active_items = _selected(element, "ItemSet", "activeItemSet")
-        weapon_set = 2 if active_items.get("useSecondWeaponSet") == "true" else 1
+        # PoB2 0.26 writes weaponSet (1 to 3), earlier versions useSecondWeaponSet. The planner knows two sets.
+        weapon_set = 2 if active_items.get("weaponSet", "2" if active_items.get("useSecondWeaponSet") == "true"
+                                           else "1") == "2" else 1
         for slot in active_items.findall("Slot"):
-            if (gear := items.get(slot.get("itemId"))) and (key := slot.get("name")):
+            if (gear := items.get(slot.get("itemId"))) and (key := slot.get("name")) and " Set 3" not in key:
                 build["gear"][POB_SLOTS.get(key, key)] = {**gear, **({"goal": slot.get("note")} if slot.get("note") else {})}
     if (element := root.find("Skills")) is not None:
         build["gems"] = _pob_skills(element)

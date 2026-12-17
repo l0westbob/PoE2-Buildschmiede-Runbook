@@ -13,7 +13,8 @@ from poe2_boss_clips import BossClipStore
 from poe2_build_import_interface_controls import PlanLooks, photo, surface_grid
 from poe2_experience import EXPERIENCE_LEVELS
 from poe2_game_panels import BOSS_FIGHT, CONTROLLER_PANEL, CONTROLLER_PANEL_NAME, PANEL_NAMES, PANEL_STATUS
-from poe2_hotkeys import HIDEOUT_ACTION, HUD_HOTKEYS, ITEM_CHECK_ACTION, MODIFIER_KEYSYMS, display_hotkey, pressed_hotkey
+from poe2_hotkeys import (HIDEOUT_ACTION, HUD_HOTKEYS, ITEM_CHECK_ACTION, MODIFIER_KEYSYMS, PadCapture,
+                          display_hotkey, pad_text, pressed_hotkey)
 from poe2_hud_icons import hud_icon
 from poe2_language import LANGUAGES, ui_text
 from poe2_overlay_base import (
@@ -29,6 +30,7 @@ from poe2_overlay_theme_art import (
     CHRISTMAS_MOTIF, CLASSIC, mix_color, paint_christmas_ornaments, paint_christmas_scene, paint_rule,
 )
 from poe2_overlay_version import APP_NAME, BUILD_LABEL, PACKAGE_CHANNEL
+from poe2_second_character import SECOND_CHARACTER_LABEL, second_character_summary
 
 
 def card_corners(widget, fill, edge, ground, radius, cache):
@@ -59,17 +61,40 @@ class SettingsDialogMixin:
         and Escape keep their usual meaning. A key the Runbook already uses globally never reaches the field: while
         the field has focus, poll_hotkeys hands such a key to it instead of running its action."""
         held = set()
+        pad = {"job": None, "capture": None}
+        read_pad = getattr(self.native, "controller_buttons", None) if getattr(
+            self.native, "controller_hotkeys", False) else None
 
         def take(text):
             entry.delete(0, "end")
             entry.insert(0, display_hotkey(text, self.language == "en"))
 
+        def poll_pad():
+            # A controller combination pressed while the field has focus goes into it like a key.
+            pad["job"] = None
+            buttons = read_pad()
+            if buttons is None:
+                return
+            if pad["capture"] is None:
+                pad["capture"] = PadCapture(buttons)
+            elif mask := pad["capture"].update(buttons):
+                take(pad_text(mask, self.language == "en"))
+            pad["job"] = entry.after(40, poll_pad)
+
+        def stop_pad():
+            if pad["job"] is not None:
+                entry.after_cancel(pad["job"])
+            pad["job"] = pad["capture"] = None
+
         def focus_in(_event=None):
             held.clear()
             self.hotkey_capture = take
+            if read_pad is not None and pad["job"] is None:
+                poll_pad()
 
         def focus_out(_event=None):
             held.clear()
+            stop_pad()
             if getattr(self, "hotkey_capture", None) is take:
                 self.hotkey_capture = None
 
@@ -744,6 +769,10 @@ class SettingsDialogMixin:
 
         frame = settings_pages["hud"]
         arrangement = detail_group(lambda _: "In-game view layout" if self.language == "en" else "Anordnung der Spielansicht")
+        price_view = detail_group(
+            lambda _: "Price check view" if self.language == "en" else "Preis-Check-Ansicht",
+            explanation=("So sieht das Fenster aus, das der Preis-Check-Hotkey öffnet.",
+                         "How the window the price check hotkey opens looks."))
         arrangement_box = settings_dropdown(arrangement, width=24)
         arrangement_box.pack(fill="x")
         edge_controls = tk.Frame(arrangement)
@@ -813,6 +842,30 @@ class SettingsDialogMixin:
                textvariable=caption(lambda _: "Price check only (no HUD)" if self.language == "en"
                                     else "Nur Preis-Check (ohne HUD)"),
                command=lambda: self.set_price_check_only(price_check_only.get())).pack(fill="x", pady=row_gap)
+
+        from poe2_price_views import view_choices, view_key
+
+        price_view_box = settings_dropdown(price_view, width=24)
+        price_view_box.pack(fill="x")
+        price_view_text = tk.Label(price_view, justify="left", anchor="w", textvariable=caption(
+            lambda _: next(text for key, _, text in view_choices(self.language) if key == view_key(self))))
+        price_view_text.pack(fill="x", pady=(px(5), row_gap))
+        price_view_text.bind("<Configure>", lambda event: price_view_text.configure(
+            wraplength=event.width) if event.width > 1 else None)
+
+        def update_price_view_choices():
+            choices = view_choices(self.language)
+            price_view_box.configure(values=[name for _, name, _ in choices])
+            price_view_box.current([key for key, _, _ in choices].index(view_key(self)))
+
+        def select_price_view(_event):
+            index = price_view_box.current()
+            if index >= 0:
+                self.save_preferences(item_check_view=view_choices(self.language)[index][0])
+                update_labels()
+
+        update_price_view_choices()
+        price_view_box.bind("<<ComboboxSelected>>", select_price_view)
 
         def press_toggle(event):
             # Keep the normal ttk release and keyboard bindings without drawing focus on mouse clicks.
@@ -1129,6 +1182,7 @@ class SettingsDialogMixin:
             self.set_language(list(LANGUAGES)[language_box.current()])
             update_labels()
             update_experience_choices()
+            update_price_view_choices()
             update_theme_choices()
             update_card_choices()
             update_menu_choices()
@@ -1191,6 +1245,12 @@ class SettingsDialogMixin:
                descriptionvariable=caption(lambda _: "Off: experience the end of the story spoiler-free."
                                            if self.language == "en"
                                            else "Aus: Du erlebst das Ende der Geschichte spoilerfrei.")
+               ).pack(fill="x", pady=row_gap)
+        dialog.second_character = second_character = tk.BooleanVar(dialog, self.second_character)
+        switch(campaign_display, variable=second_character,
+               command=lambda: self.set_second_character(second_character.get()),
+               textvariable=caption(lambda _: SECOND_CHARACTER_LABEL[self.language == "en"]),
+               descriptionvariable=caption(lambda _: second_character_summary(self.language))
                ).pack(fill="x", pady=row_gap)
         frame = settings_pages["campaign"]
         checklist = detail_group(lambda _: "Checklist" if self.language == "en" else "Checkliste", campaign_options)
@@ -1671,6 +1731,10 @@ class SettingsDialogMixin:
         def hotkey_help(language):
             example = ("Click a field and press the key or combination  |  Backspace = off" if language == "en"
                        else "Feld anklicken und Taste oder Kombination drücken  |  Rücktaste = aus")
+            if getattr(self.native, "controller_hotkeys", False):
+                example += ("\nController: press buttons together in the field, e.g. LB+A. The game still sees them."
+                            if language == "en" else
+                            "\nController: Knöpfe gemeinsam im Feld drücken, z. B. LB+A. Das Spiel sieht sie trotzdem.")
             if self._allows_hotkey(HIDEOUT_ACTION):
                 advice = ("Use /hideout with the chat closed and Enter assigned to open it." if language == "en"
                           else "/hideout bei geschlossenem Spielchat verwenden. Eingabe öffnet den Chat.")

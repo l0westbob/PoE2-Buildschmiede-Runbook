@@ -569,6 +569,12 @@
     "Ungültige Taste {key}. Nutze z. B. 9, F6 oder Strg+Alt+R.": {
       "en": "Invalid key {key}. Try 9, F6 or Ctrl+Alt+R."
     },
+    "Unbekannter Controller-Knopf: {key}. Nutze z. B. Pad LB+A.": {
+      "en": "Unknown controller button: {key}. Try Pad LB+A."
+    },
+    "Controller-Knöpfe gehen als Kürzel bisher nur unter Windows: {key}": {
+      "en": "Controller buttons work as shortcuts only on Windows so far: {key}"
+    },
     "{key} ist im Guide bereits belegt.": {
       "en": "{key} is already assigned in the guide."
     },
@@ -16086,27 +16092,30 @@
           "tone": "quest",
           "lines": [
             {
-              "hybrid": "Besiege Krutog, Lord of Kin im Thronsaal. Wenn ein Weapon Piece oder Matikis Käfig markiert ist, erledige das Ziel vor der Rückkehr nach Kingsmarch.",
-              "de": "Besiege Krutog, Herrscher der Kin im Thronsaal. Wenn ein Waffenfragment oder Matikis Käfig markiert ist, erledige das Ziel vor der Rückkehr nach Königsmark.",
-              "en": "Defeat Krutog, Lord of Kin in the throne room. If a weapon piece or Matiki's cage is marked, finish that objective before returning to Kingsmarch.",
+              "hybrid": "Besiege Krutog, Lord of Kin im Thronsaal. Danach steht dort Matikis Käfig, und er ist leicht zu übersehen. Öffne ihn und sprich mit Matiki, sonst bleibt das Eye of Hinekora mit seinen permanenten Boni verschlossen. Ist hier ein Weapon Piece markiert, nimm es vor der Rückkehr nach Kingsmarch mit.",
+              "de": "Besiege Krutog, Herrscher der Kin im Thronsaal. Danach steht dort Matikis Käfig, und er ist leicht zu übersehen. Öffne ihn und sprich mit Matiki, sonst bleibt das Auge von Hinekora mit seinen dauerhaften Boni verschlossen. Ist hier ein Waffenfragment markiert, nimm es vor der Rückkehr nach Königsmark mit.",
+              "en": "Defeat Krutog, Lord of Kin in the throne room. Matiki's cage stands there afterwards and is easy to miss. Open it and speak to Matiki, or the Eye of Hinekora and its permanent bonuses stay locked. If a weapon piece is marked here, take it before returning to Kingsmarch.",
               "checkId": "route:a4-volcanic",
               "termRefs": {
                 "de": {
                   "Krutog, Herrscher der Kin": "act4.krutog",
-                  "Waffenfragment": "act4.fragment",
                   "Matikis": "npc.matiki",
+                  "Auge von Hinekora": "act4.eye",
+                  "Waffenfragment": "act4.fragment",
                   "Königsmark": "act3.kings"
                 },
                 "en": {
                   "Krutog, Lord of Kin": "act4.krutog",
-                  "weapon piece": "act4.fragment",
                   "Matiki": "npc.matiki",
+                  "Eye of Hinekora": "act4.eye",
+                  "weapon piece": "act4.fragment",
                   "Kingsmarch": "act3.kings"
                 },
                 "hybrid": {
                   "Krutog, Lord of Kin": "act4.krutog",
-                  "Weapon Piece": "act4.fragment",
                   "Matikis": "npc.matiki",
+                  "Eye of Hinekora": "act4.eye",
+                  "Weapon Piece": "act4.fragment",
                   "Kingsmarch": "act3.kings"
                 }
               }
@@ -16167,18 +16176,21 @@
         },
         {
           "section": "Quest",
-          "hybrid": "Krutog → Questmarker prüfen → Kingsmarch",
-          "de": "Krutog → Questmarker prüfen → Königsmark",
-          "en": "Krutog → check quest marker → Kingsmarch",
+          "hybrid": "Krutog → Matikis Käfig im Thronsaal öffnen, leicht zu übersehen → Kingsmarch",
+          "de": "Krutog → Matikis Käfig im Thronsaal öffnen, leicht zu übersehen → Königsmark",
+          "en": "Krutog → open Matiki's cage in the throne room, easy to miss → Kingsmarch",
           "checkId": "route:a4-volcanic",
           "termRefs": {
             "de": {
+              "Matikis": "npc.matiki",
               "Königsmark": "act3.kings"
             },
             "en": {
+              "Matiki": "npc.matiki",
               "Kingsmarch": "act3.kings"
             },
             "hybrid": {
+              "Matikis": "npc.matiki",
               "Kingsmarch": "act3.kings"
             }
           }

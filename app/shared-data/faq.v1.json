@@ -453,6 +453,135 @@
         "https://www.pathofexile.com/forum/view-thread/4021629",
         "https://pathofexile2.com/community/post/683"
       ]
+    },
+    {
+      "id": "quest-bonus-refund",
+      "topic": "campaign",
+      "patch": "1.0",
+      "patchStatus": "verified",
+      "question": {
+        "de": "Kann ich die Wahl bei dauerhaften Questboni nachträglich ändern?",
+        "en": "Can I change my choice of a permanent quest bonus later?",
+        "hybrid": "Kann ich die Wahl bei permanenten Questboni nachträglich ändern?"
+      },
+      "answer": {
+        "de": "Ja. Sprich mit dem Verhüllten. Dort setzt du einen gewählten dauerhaften Questbonus wie passive Punkte zurück und wählst direkt neu.",
+        "en": "Yes. Speak to the Hooded One. There you refund a chosen permanent quest bonus like passive points and pick a new one right away.",
+        "hybrid": "Ja. Sprich mit dem Hooded One. Dort refundest du einen gewählten permanenten Questbonus wie Passive Points und wählst direkt neu."
+      },
+      "aliases": [
+        "Questboni ändern",
+        "Perma Questboni",
+        "permanente Questboni",
+        "dauerhafte Boni",
+        "Questbelohnung ändern",
+        "Bonus zurücksetzen",
+        "Questbonus refunden",
+        "change quest reward",
+        "Hooded One",
+        "Verhüllter",
+        "Respec"
+      ],
+      "target": {
+        "path": "/kampagne/",
+        "anchor": "",
+        "dependency": ""
+      },
+      "source_slides": [],
+      "sources": []
+    },
+    {
+      "id": "matiki-cage",
+      "topic": "campaign",
+      "patch": "1.0",
+      "patchStatus": "verified",
+      "question": {
+        "de": "Mir fehlen die 5 % Widerstand aus Akt 4 oder ich habe den weißen Affen nie gesehen. Was habe ich verpasst?",
+        "en": "I'm missing the 5% resistance bonuses from Act 4, or I never met the white ape. What did I miss?",
+        "hybrid": "Mir fehlen die 5 % Resistance aus Akt 4 oder ich habe den weißen Affen nie gesehen. Was habe ich verpasst?"
+      },
+      "answer": {
+        "de": "Wahrscheinlich hast du Matikis Käfig übersehen. In dieser Liga steht er in den Vulkanischen Bauen auf der Insel der Kin, im Thronsaal nach dem Kampf gegen Krutog, Herrscher der Kin. Ohne Matiki bleibt das Auge von Hinekora verschlossen. Damit fehlen dir 5 % erhöhtes maximales Mana, die Hallen der Toten mit Yama, dem Weißen und den Tätowierungen für +5 % Widerstand oder +5 auf ein Attribut sowie Hinekoras +2 Fertigkeitspunkte für Waffensets. Reise über den Wegpunkt zurück in die Vulkanischen Baue, öffne den Käfig und sprich mit Matiki. Danach segelst du von Königsmark zum Auge von Hinekora.",
+        "en": "You most likely missed Matiki's cage. This league it stands in the Volcanic Warrens on the Isle of Kin, in the throne room after the fight against Krutog, Lord of Kin. Without Matiki the Eye of Hinekora stays locked. You then miss 5% increased maximum Mana, the Halls of the Dead with Yama the White and the tattoos for +5% resistance or +5 to an attribute, and Hinekora's +2 Weapon Set Passive Skill Points. Take the Waypoint back to the Volcanic Warrens, open the cage and speak to Matiki. Then sail from Kingsmarch to the Eye of Hinekora.",
+        "hybrid": "Wahrscheinlich hast du Matikis Käfig übersehen. In dieser Liga steht er in den Volcanic Warrens auf der Isle of Kin, im Thronsaal nach dem Kampf gegen Krutog, Lord of Kin. Ohne Matiki bleibt das Eye of Hinekora verschlossen. Damit fehlen dir 5 % erhöhtes maximales Mana, die Halls of the Dead mit Yama the White und den Tattoos für +5 % Resistance oder +5 auf ein Attribut sowie Hinekoras +2 Weapon Set Passive Skill Points. Reise über den Waypoint zurück in die Volcanic Warrens, öffne den Käfig und sprich mit Matiki. Danach segelst du von Kingsmarch zum Eye of Hinekora."
+      },
+      "aliases": [
+        "Matiki",
+        "Matikis Käfig",
+        "Matiki's cage",
+        "Käfig",
+        "cage",
+        "Auge von Hinekora",
+        "Eye of Hinekora",
+        "Hinekora",
+        "Hallen der Toten",
+        "Halls of the Dead",
+        "Yama",
+        "weißer Affe",
+        "Affe",
+        "white ape",
+        "Tätowierung",
+        "Tattoo",
+        "Widerstand",
+        "Resistance",
+        "Krutog",
+        "Vulkanische Baue",
+        "Volcanic Warrens",
+        "Akt 4",
+        "Act 4"
+      ],
+      "target": {
+        "path": "/kampagne/volcanic-warrens/",
+        "anchor": "gebiet-quest-basis",
+        "dependency": ""
+      },
+      "source_slides": [],
+      "sources": []
+    },
+    {
+      "id": "act4-weapon-pieces",
+      "topic": "campaign",
+      "patch": "1.0",
+      "patchStatus": "verified",
+      "question": {
+        "de": "„Erforscht die Inseln“ geht nicht weiter, obwohl alle Bosse in Akt 4 besiegt sind?",
+        "en": "\"Explore the Islands\" won't progress although every Act 4 boss is dead?",
+        "hybrid": "„Explore the Islands“ geht nicht weiter, obwohl alle Bosse in Akt 4 besiegt sind?"
+      },
+      "answer": {
+        "de": "Wahrscheinlich hast du bei einem Waffenteil-Boss den Verhüllten verpasst. Er erscheint nach dem Kill teils erst Sekunden später, und erst wenn du ihn ansprichst, zählt das Teil. Das Spiel zeigt danach nirgends an, wo eins fehlt. Wie viele du hast, steht im Text von „Die Suche“.\n\nSo holst du es nach: Halte Strg gedrückt und betritt die Bosszone als neue Instanz. Besiege den Boss erneut, warte in der Arena und sprich den Verhüllten an.\n\nIn 1.0 tragen Diamora (Singende Höhlen), die Geißel des Himmels (Würgerinsel) und der Gefangene (Ort der Abgeschiedenheit) die Teile, Krutog hat Matiki. Mit jeder neuen Liga wechselt die Verteilung. Ohne aktuelle Liste machst du im Zweifel alle vier Bosse neu.",
+        "en": "You most likely missed the Hooded One after a weapon piece boss. He sometimes appears seconds after the kill, and the piece only counts once you speak to him. The game never shows where one is missing. The text of \"The Search\" tells you how many you have.\n\nTo get it: hold Ctrl and enter the boss zone as a new instance. Kill the boss again, wait in the arena and speak to the Hooded One.\n\nIn 1.0 the pieces are with Diamora (Singing Caverns), the Scourge of the Skies (Shrike Island) and the Prisoner (Solitary Confinement); Krutog has Matiki. The distribution changes with every new league. Without a current list, redo all four bosses.",
+        "hybrid": "Wahrscheinlich hast du bei einem Weapon-Piece-Boss den Hooded One verpasst. Er erscheint nach dem Kill teils erst Sekunden später, und erst wenn du ihn ansprichst, zählt das Piece. Das Spiel zeigt danach nirgends an, wo eins fehlt. Wie viele du hast, steht im Text von „The Search“.\n\nSo holst du es nach: Halte Strg gedrückt und betritt die Bosszone als neue Instanz. Besiege den Boss erneut, warte in der Arena und sprich den Hooded One an.\n\nIn 1.0 tragen Diamora (Singing Caverns), die Scourge of the Skies (Shrike Island) und The Prisoner (Solitary Confinement) die Pieces, Krutog hat Matiki. Mit jeder neuen Liga wechselt die Verteilung. Ohne aktuelle Liste machst du im Zweifel alle vier Bosse neu."
+      },
+      "aliases": [
+        "Waffenteil",
+        "Waffenteile",
+        "Weapon Piece",
+        "Weapon Pieces",
+        "Die Suche",
+        "The Search",
+        "Erforscht die Inseln",
+        "Explore the Islands",
+        "Verhüllter",
+        "Hooded One",
+        "Makoru",
+        "Arastas",
+        "Diamora",
+        "Geißel des Himmels",
+        "Scourge of the Skies",
+        "Der Gefangene",
+        "The Prisoner",
+        "Krutog",
+        "Akt 4",
+        "Act 4"
+      ],
+      "target": {
+        "path": "/kampagne/",
+        "anchor": "",
+        "dependency": ""
+      },
+      "source_slides": [],
+      "sources": []
     }
   ]
 }

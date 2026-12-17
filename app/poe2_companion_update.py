@@ -49,6 +49,14 @@ class UpdateRelease:
     signed: SignedMetadata | None = None
 
 
+def release_label(version: str) -> str:
+    """The feed's "1.3.0" as the Runbook names its versions: "v.1.3"."""
+    parts = version.split(".")
+    while len(parts) > 2 and parts[-1] == "0":
+        parts.pop()
+    return "v." + ".".join(parts)
+
+
 def parse_release(data: object) -> UpdateRelease:
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise UpdateError("Unknown update feed schema")

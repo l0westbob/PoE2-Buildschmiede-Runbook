@@ -6,6 +6,7 @@ import re
 import tkinter as tk
 import webbrowser
 
+from poe2_campaign_bonuses import CAMPAIGN_BONUSES, bonus_statuses, permanent_bonuses
 from poe2_focus_route import (
     FIRST_RUNE, FIRST_TWO_RUNES, SMITHING_TOOLS, act_one_beginner_tip, act_one_focus_area, focus_zone_key,
     red_vale_first_two_runes_done,
@@ -13,7 +14,7 @@ from poe2_focus_route import (
 from poe2_language import CATALOG, area_label, boss_text, display_label, guide_edit, ui_text
 from poe2_lexicon import web_url
 from poe2_overlay_base import (
-    BOSS_KINDS, BOSS_MARKER, CAMPAIGN_ACTS, GOLD, GUIDE_BLUE, INFO, LAYOUT_KINDS, LIVE_TRACKER_FEEDBACK_MS, MUTED,
+    BOSS_KINDS, BOSS_MARKER, CAMPAIGN_ACTS, DANGER, GOLD, GUIDE_BLUE, INFO, LAYOUT_KINDS, LIVE_TRACKER_FEEDBACK_MS, MUTED,
     OBJECTIVE_INSET, QUEST, ROLE_COLORS, SUCCESS, TRACKER_TOPICS, VERTICAL_SHELL_PADDING, area_clues,
     campaign_focus_xp_tip, campaign_layout_id, next_objective, quest_clues, reward_key, zone_key,
 )
@@ -23,6 +24,7 @@ from poe2_overlay_theme_art import mix_color
 from poe2_r18_features import AREA_TERM_ALIASES, TERM_CATALOG, hub_kind, hud_check_id, item_spans
 from poe2_regex import ACT_ONE_BOOTS_PRESET, preset_profile, search_query
 from poe2_regex_ui import copy_regex
+from poe2_second_character import for_second_character
 from poe2_shared_content import campaign_section_rows, sections_for_mode
 
 
@@ -325,7 +327,10 @@ class CampaignViewMixin:
         colors.update({name: ROLE_COLORS[TERM_CATALOG[ident]["role"]]
                        for name, ident in AREA_TERM_ALIASES.get(diagram_id, {}).items()})
         if "sections" in diagram:
+            second_character = getattr(self.app, "second_character", False)
             for section, meta, lines in campaign_section_rows(diagram, mode):
+                if second_character:
+                    lines = for_second_character(lines)
                 image = (meta.get("image") or {}).get("asset","").split("/")[-1] if meta else (section.get("image") if not short else None)
                 if lines or image or (diagram.get("template") and meta):
                     route_message(section["heading"], tone=meta.get("tone",section["tone"]), heading=True,
@@ -671,6 +676,45 @@ class CampaignViewMixin:
             title = CATALOG.get("areas", {}).get(area, {}).get(language, name)
             self.lookup_row(parent, title, lambda area=area: self._show_lookup_area((active, area)),
                             "quest", self.section_color(QUEST))
+
+    def _render_campaign_bonuses(self, parent, state, index, language):
+        """Every permanent bonus of the campaign on one page, by act: what to do in a few words and where, and
+        whether this run has it, still has it ahead or left it behind in an earlier act. A row opens its area."""
+        english = language == "en"
+        self.pack_message(parent, display_label(CAMPAIGN_BONUSES, language), tone="gold")
+        bonuses = permanent_bonuses(state, index, language)
+        if not bonuses:
+            self.pack_message(parent, "No permanent bonuses available." if english else
+                              "Keine dauerhaften Boni verfügbar.")
+            return
+        acts = tuple(index)
+        live_zone = zone_key(state.get("progress", {}).get("currentAct"))
+        current = next((act for act, areas in index.items() if live_zone in areas), None)
+        checked = self.app.checklist["checked"]
+        statuses = bonus_statuses(bonuses, checked, acts, current)
+        done, missed = statuses.count("done"), statuses.count("missed")
+        summary = f"{done} of {len(bonuses)} done" if english else f"{done} von {len(bonuses)} erledigt"
+        if missed:
+            summary += f" · {missed} missed in earlier acts" if english else f" · {missed} in früheren Akten verpasst"
+        self.pack_message(parent, summary, tone="danger" if missed else "success" if done == len(bonuses) else "text")
+        if not done:
+            self.pack_message(parent, "Tick a bonus on its area page and it counts here. A row opens its area." if english
+                              else "Hake einen Bonus auf seiner Gebietsseite ab, dann zählt er hier. "
+                              "Eine Zeile öffnet ihr Gebiet.", tone="muted", points=10)
+        badges = {"done": ("✓ Done" if english else "✓ Erledigt", SUCCESS),
+                  "missed": ("Missed" if english else "Verpasst", DANGER)}
+        areas = CATALOG.get("areas", {})
+        for act in acts:
+            rows = [(bonus, status) for bonus, status in zip(bonuses, statuses) if bonus["act"] == act]
+            if not rows:
+                continue
+            self.pack_message(parent, act if english else act.replace("Act ", "Akt "), tone="quest")
+            for bonus, status in rows:
+                badge, color = badges.get(status, ("", QUEST))
+                place = areas.get(bonus["area"], {}).get(language, bonus["name"])
+                self.lookup_row(parent, bonus["text"],
+                                lambda bonus=bonus: self._show_lookup_area((bonus["act"], bonus["area"])),
+                                "quest", self.section_color(color), badge=badge, subtitle=place)
 
     def _sync_objective_bar(self):
         show = self.showing_objective_bar

@@ -8,6 +8,7 @@ from poe2_focus_conquerors import CONQUEROR_STEPS
 from poe2_language import CATALOG, display_label
 from poe2_focus_steps import FocusStep, step
 from poe2_r18_features import area_key
+from poe2_second_character import SKIPPED_CHECKS
 
 
 @dataclass(frozen=True)
@@ -506,7 +507,9 @@ def act_one_beginner_tip(zone, view, confirmed=(), *, checked=None):
 
 
 def _town_route(checked, recent):
-    campaign_checks = {key for key, value in checked.items() if value and not key.startswith("setup:")}
+    # Setup choices and the account unlocks of second character mode are no campaign progress.
+    campaign_checks = {key for key, value in checked.items()
+                       if value and not key.startswith("setup:") and key not in SKIPPED_CHECKS}
     if recent and recent[-1] == "riverbank" and campaign_checks <= {"boss:miller", FIRST_GEM}:
         return RENLY_FIRST_GEM, LEAVE_CAMP
     if "ogham manor" in recent or any(checked.get(key) for key in (GEONOR, CANDLEMASS_REWARD, MANOR_ROUTE)):

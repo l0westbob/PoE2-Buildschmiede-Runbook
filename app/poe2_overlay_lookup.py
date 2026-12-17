@@ -567,7 +567,9 @@ def published_terms(language, website):
     for entry in website.values():
         if search_text(entry.get("catalogueItem", "")) in visible:
             continue
-        if any(search_text(title) in hidden for title in entry["title"].values() if title):
+        # An Atlas map is no item: "Augury" stays a map even though a retired item has that name.
+        if entry.get("section") != "maps" and any(search_text(title) in hidden
+                                                  for title in entry["title"].values() if title):
             continue
         title = localized_text(entry["title"], language)
         summary = term_summary(entry, language)
@@ -892,6 +894,10 @@ def lookup_entries(language, campaign, companion, hotkeys, mode, website=None, *
                         "Mod pools", "Rollgewicht", "Roll weight", "Itemlevel", "Gegenstandsstufe"))
     yield make("tools", "Web Build Planner ↗" if language == "en" else "Build-Planer auf der Website ↗",
                target="build-planner-web", aliases=("Build Planner", "Build-Planer", "Web-Planer", "Passive Tree", "Passivbaum"))
+    yield make("tools", "PoB2 converter" if language == "en" else "PoB2-Konverter", target="pob-converter",
+               aliases=("PoB2-Konverter", "PoB2 converter", "Path of Building", "PoB", "PoB-Code", "PoB code",
+                        "Konverter", "Converter", "Umwandeln", "Convert"),
+               content=("Mobalytics", "poe.ninja", "Build Planner", "Export", "Loadout"))
     for key, titles in AFFIX_TIPS.items():
         yield make("tips", display_label(titles, language), target=key,
                    aliases=(*titles, "Affix-Guide", "Affix guide"))
@@ -983,7 +989,8 @@ def lookup_kind(entry):
             return "overlay-menu"
         if entry.target["tab"] == "quests":
             return "atlas-quests"
-    if entry.category == "tools" and entry.target in {"respec", "crafting-helper", "regex", "affixes", "build-planner-web"}:
+    if entry.category == "tools" and entry.target in {"respec", "crafting-helper", "regex", "affixes", "build-planner-web",
+                                                      "pob-converter"}:
         return "overlay-menu"
     if entry.category != "lexicon":
         return entry.category

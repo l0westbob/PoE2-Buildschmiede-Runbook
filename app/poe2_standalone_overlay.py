@@ -47,19 +47,20 @@ from poe2_overlay_theme_art import (
     status_color,
 )
 from poe2_regex_ui import RegexState
+from poe2_second_character import with_account_unlocks
 from poe2_speedrun import area_segment, elapsed as timer_elapsed
 from poe2_speedrun_hud import SpeedrunHUD
 from poe2_lexicon import league_guides, lineage_sources, merge_published_lexicon
 from poe2_lexicon_ui import LEAGUE_VISUALS, LexiconBrowser
 from poe2_build_art import build_icon
 from poe2_overlay_version import APP_NAME, BUILD, BUILD_LABEL, INSTALLED_BUILD, PACKAGE_CHANNEL
-from poe2_companion_update import UpdateError, check_for_update, stage_setup, verified_setup
+from poe2_companion_update import UpdateError, check_for_update, release_label, stage_setup, verified_setup
 from poe2_r18_features import PALETTE, hud_check_id, hub_kind
 from poe2_r18_features import ITEM_COLORS, TERM_CATALOG, term_aliases, term_key, term_matches
 from poe2_language import LANGUAGES, CATALOG, ui_text, boss_text, display_label, guide_edit, guide_edit_roles
 from poe2_r18_panel import show_checklist
 from poe2_hotkeys import (HIDEOUT_ACTION, HUD_HOTKEYS, ITEM_CHECK_ACTION, ITEM_CHECK_OLD_DEFAULT, ITEM_COPY_ACTION,
-                          ITEM_COPY_WAIT, SEARCH_FOCUS_ACTION, hotkey_binding,
+                          ITEM_COPY_WAIT, PRICE_CLOSE_ACTION, SEARCH_FOCUS_ACTION, hotkey_binding, is_pad_binding,
                          HotkeyRegistrationError, display_hotkey, timer_bindings)
 from poe2_website_content import WebsiteContent, merge_builds
 from poe2_term_tooltip import TermTooltips
@@ -73,6 +74,7 @@ from poe2_settings_dialog import SettingsDialogMixin
 from poe2_onboarding_ui import OnboardingMixin
 from poe2_market_view import MarketViewMixin
 from poe2_lookup_view import LookupViewMixin
+from poe2_campaign_bonuses import CAMPAIGN_BONUS_PAGE
 from poe2_campaign_view import CampaignViewMixin
 from poe2_overlay_base import (
     ACTIVE_BG, ATLAS_FILE, ATLAS_TABLET_TONE, ATLAS_WAYSTONE_TONE, BASE_DIR, BOSS_MARKER, BRAND_IMAGES, BRAND_URL,
@@ -86,6 +88,7 @@ from poe2_overlay_base import (
     PREVIEW_BG, PageTab, QUEST, ROLE_COLORS, ROUTE_RETIRE_MS, ROUTE_STAGE_LIMIT_MS, ROUTE_STAGE_POLL_MS,
     ROUTE_WHEEL_LATCH_S, SEARCH_BAR_SECTIONS, SEARCH_FOCUS_CHECK_MS, SEARCH_FOCUS_GRACE_S, SEARCH_WARMUP_DELAY_MS,
     SECTION_PALETTES, SUCCESS, TEXT, THEMES, THEME_APPEARANCE, TITLE, TOP_BAR_EDGES, TRACKER_TOPICS, TRANSPARENT,
+    UPDATE_CHECK_SECONDS,
     VERTICAL_ICON_ROW, VERTICAL_ICON_WIDTH, VERTICAL_NAV_COLUMNS, VERTICAL_NAV_ROW, VERTICAL_NAV_TILE,
     VERTICAL_PAGE_HEIGHTS, VERTICAL_SHELL_PADDING, WHEEL_SETTLE_MS, area_clues, campaign_focus_xp_tip, campaign_index, campaign_layout_id,
     format_time, next_objective, without_late_acts, zone_key,
@@ -308,6 +311,12 @@ class GuideWindow(CampaignViewMixin, LookupViewMixin, MarketViewMixin):
         return self.guide_section == "lookup" and self.lookup_category == "campaign" and self.lookup_subcategory == "book"
 
     @property
+    def campaign_bonuses_open(self):
+        """The list of permanent bonuses shows; an area opened from it keeps the subcategory for Back."""
+        return (self.guide_section == "lookup" and self.lookup_category == "campaign" and not self.lookup_campaign_result
+                and self.lookup_subcategory == CAMPAIGN_BONUS_PAGE)
+
+    @property
     def display_language(self):
         return self.welcome_sample.language if self.welcome_sample else self.app.language
 
@@ -355,7 +364,7 @@ class GuideWindow(CampaignViewMixin, LookupViewMixin, MarketViewMixin):
         if entry.category == "tools":
             if entry.target in {"affixes", "crafting-helper"}:
                 return self.allows("crafting")
-            if entry.target == "build-planner-web":
+            if entry.target in ("build-planner-web", "pob-converter"):
                 return self.allows("campaign_tools")
             return self.allows("endgame") or entry.target in ("respec", "regex")
         if entry.category == "tips" and isinstance(entry.target, str) and entry.target in AFFIX_TIPS:
@@ -1577,19 +1586,35 @@ class GuideWindow(CampaignViewMixin, LookupViewMixin, MarketViewMixin):
             self.guide_update_text.configure(wraplength=width)
 
     def sync_guide_update(self):
-        """Offer the newer version of the guide being played while the Runbook is expanded."""
-        waiting = None if self.content_hidden or self.welcome_sample else self.app.waiting_guide()
-        shown = (*waiting, self.display_language) if waiting else None
+        """Offer a newer Runbook, else the newer version of the guide being played, while the Runbook is
+        expanded. One line serves both; the guide's offer follows once the Runbook's is taken or put off."""
+        offer = None
+        if not (self.content_hidden or self.welcome_sample):
+            waiting = self.app.waiting_guide()  # also hands waiting versions to guides no longer in use
+            update = self.app.waiting_runbook_update()
+            offer = ("runbook", *update) if update else ("guide", *waiting) if waiting else None
+        shown = (*offer, self.display_language) if offer else None
         if shown == self.guide_update_shown and bool(shown) == (self.guide_update_bar.winfo_manager() == "grid"):
             return
         self.guide_update_shown = shown
         if shown:
-            key, name, language = shown
+            kind, key, detail, language = shown
             english = language == "en"
-            self.guide_update_key = key
-            self.guide_update_text.configure(text=f"Update available for the build guide “{name}”." if english else
-                                             f"Update für den Build-Guide „{name}“ verfügbar.")
-            self.guide_update_button.configure(text="Update" if english else "Aktualisieren")
+            self.guide_update_key = kind, key
+            if kind == "runbook":
+                label, action = detail
+                text = (f"Update available for the Runbook ({label})." if english else
+                        f"Update für das Runbook verfügbar ({label}).")
+                if action == "install":
+                    text += " The Runbook restarts for it." if english else " Das Runbook startet dabei neu."
+                button = (("Download" if english else "Herunterladen") if action == "download" else
+                          "Update" if english else "Aktualisieren")
+            else:
+                text = (f"Update available for the build guide “{detail}”." if english else
+                        f"Update für den Build-Guide „{detail}“ verfügbar.")
+                button = "Update" if english else "Aktualisieren"
+            self.guide_update_text.configure(text=text)
+            self.guide_update_button.configure(text=button)
             self.guide_later_button.configure(text="Later" if english else "Später")
             self.guide_update_bar.grid(row=self._hud_row(1), column=0, sticky="ew", pady=(0, 3))
         else:
@@ -1600,17 +1625,26 @@ class GuideWindow(CampaignViewMixin, LookupViewMixin, MarketViewMixin):
         self._schedule_targets()
 
     def _take_guide_update(self):
-        key = self.guide_update_key
-        if key and self.app.take_website_guide(key):
+        kind, key = self.guide_update_key or (None, None)
+        if kind == "runbook":
+            self.app.take_runbook_update()
+            self.sync_guide_update()
+        elif key and self.app.take_website_guide(key):
             self.sync_guide_update()
             self.flash("Build guide updated." if self.display_language == "en" else "Build-Guide aktualisiert.")
 
     def _put_off_guide_update(self):
-        key = self.guide_update_key
-        if key:
+        kind, key = self.guide_update_key or (None, None)
+        english = self.display_language == "en"
+        if kind == "runbook":
+            self.app.put_off_runbook_update()
+            self.sync_guide_update()
+            self.flash("The update is offered again at the next start." if english else
+                       "Das Update wird beim nächsten Start wieder angeboten.")
+        elif key:
             self.app.put_off_website_guide(key)
             self.sync_guide_update()
-            self.flash("The new version applies from the next start." if self.display_language == "en" else
+            self.flash("The new version applies from the next start." if english else
                        "Die neue Fassung gilt ab dem nächsten Start.")
 
     def _configured(self, event):
@@ -3436,12 +3470,14 @@ class GuideWindow(CampaignViewMixin, LookupViewMixin, MarketViewMixin):
                (build["id"], stage["id"], build_phase_mode) if build else None,
                self.companion.boss_id if section == "boss" else None,
                self.endgame_page if section == "endgame" else None,
-               checks if (book and lookup_route or
+               checks if (book and lookup_route or self.campaign_bonuses_open or
                           self.app.checklist_enabled and (section in {"quest", "boss", "build"} or lookup_route))
                else None,
+               zone_key(state.get("progress", {}).get("currentAct")) if self.campaign_bonuses_open else None,
                (self.lookup_choice, self.lookup_category, self.lookup_query, self.lookup_entry, self.lookup_page,
                 self.lookup_campaign_result, self.lookup_subcategory, self.lookup_faq_overview)
-               if section == "lookup" else None, self.welcome_sample, index if book and not lookup_route else None,
+               if section == "lookup" else None, self.welcome_sample,
+               index if (book or self.campaign_bonuses_open) and not lookup_route else None,
                respec_level if showing_respec and "level" not in self.app.respec_values else None,
                id(self.app.website_lexicon()), self.app.tooltips_enabled,
                (market[1:], online, self.market_type, self.market_league, self.market_unit, self.market_query,
@@ -4151,6 +4187,7 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
             self.root.iconphoto(True, self.brand_image)
         self.brand_sizes = {}
         self.root.report_callback_exception = self.callback_error
+        self._watch_closed_windows()
         families = {family.lower(): family for family in tkfont.families(self.root)}
         self.font_families = families
         candidates = ("fontin", "constantia", "palatino linotype", "georgia", "p052", "liberation serif", "dejavu serif")
@@ -4172,6 +4209,7 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         self.build_id = self.state["guideBuild"]
         self.respec_values = {}
         self.regex_state = RegexState()
+        self.pob_conversion = None
         self.crafting_helper = CraftingHelperState()
         self.crafting_window = None
         self.current = None
@@ -4191,6 +4229,12 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         self.auto_campaign_boss = ""
         self.hotkeys = queue.Queue()
         self.item_copy_job = None
+        # Open price windows, oldest first: Escape and B close the newest. An item check from the game hands the
+        # keyboard back to the game once its window closes.
+        self.price_windows = []
+        self.price_from_game = False
+        self.price_return = False
+        self.price_settle_job = None
         self.search_focus_job = None
         self.settings = None
         self.welcome = None
@@ -4199,6 +4243,8 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         self.tutorial_marker = directory / "tutorial.pending"
         self.prefs = server.load_guide_data(self.prefs_path)
         self.state = self.story_state(self.state)
+        if self.second_character:
+            self.checklist = self.confirmed_checklist(server.checklist_snapshot(self.state))
         migrated_themes = {key: DEFAULT_THEME for key in ("theme", "beginner_theme")
                            if self.prefs.get(key) == LEGACY_RED_GREEN_THEME}
         if migrated_themes:
@@ -4211,6 +4257,12 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         self.clip_job = False
         self.companion_update_busy = False
         self.startup_update_checked = False
+        # (release, confirmed package or None) of a newer Runbook from the check at the start and every hour after;
+        # the HUD offers it in the guide's update line.
+        self.waiting_update = None
+        # Build of the newest Runbook put off with "Later" (or taken): its line stays hidden until the next start.
+        self.put_off_update = 0
+        self.update_check_job = None
         # Newer versions of a full guide in use, taken over with "Update" in the HUD (or on the next start).
         self.waiting_guides = {}
         # The waiting version the player put off with "Later": its line stays hidden until a newer one arrives.
@@ -4455,7 +4507,10 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         return experience_allows(self.experience_level, feature)
 
     def _active_bindings(self, bindings):
-        return {key: value for key, value in bindings.items() if self._allows_hotkey(key)}
+        # Controller buttons only where the backend reads a controller (Windows); elsewhere they stay saved, unused.
+        pads = bool(getattr(self.native, "controller_hotkeys", False))
+        return {key: value for key, value in bindings.items()
+                if self._allows_hotkey(key) and (pads or not is_pad_binding(value))}
 
     def _allows_hotkey(self, action):
         """Every hotkey works at every experience level; only /hideout needs a way to type into the game chat."""
@@ -4552,6 +4607,8 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         self.root.after(100, poll)
 
     def check_companion_update(self, *, manual=False):
+        """Ask the release feed for a newer Runbook. Asked for in the menu, the answer comes as a question; the
+        automatic check at the start and every hour after keeps a newer Runbook for the HUD's update line."""
         english = self.language == "en"
         title = "Runbook update" if english else "Runbook-Update"
         if self.companion_update_busy:
@@ -4560,6 +4617,7 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
                             "Die Updateprüfung oder der Download läuft bereits.",
                             parent=self._companion_dialog_parent())
             return
+        waiting = self.waiting_update
 
         def check():
             if IS_WINDOWS and INSTALLED_BUILD:
@@ -4567,6 +4625,8 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
 
                 cleanup_finished_updaters()
             release = check_for_update(BUILD)
+            if release and waiting and waiting[0] == release:
+                return waiting  # the release on offer, already confirmed (or not) an hour ago
             if release and release.signed and IS_WINDOWS and INSTALLED_BUILD:
                 try:
                     from plattform.companion_update_windows import can_install_update, get_update_signer
@@ -4591,9 +4651,13 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
                 return
             release, setup = value
             if not release:
+                self.waiting_update = None
                 if manual:
                     self.inform(title, "No newer release is available." if english else
                                 "Kein neuer freigegebener Build verfügbar.", parent=self._companion_dialog_parent())
+                return
+            if not manual:
+                self.waiting_update = value
                 return
             if setup is None:
                 self._offer_companion_download(title, release)
@@ -4623,6 +4687,44 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         """Window of the next update prompt: Options while they are open, the Runbook window while it shows,
         else the HUD."""
         return self._companion_update_parent()
+
+    def _check_companion_update_hourly(self):
+        """Hourly: ask the release feed again while the Runbook runs."""
+        self.update_check_job = None
+        if self.closed:
+            return
+        self.check_companion_update()
+        self.update_check_job = self.root.after(UPDATE_CHECK_SECONDS * 1000, self._check_companion_update_hourly)
+
+    def waiting_runbook_update(self):
+        """(build, (label, action)) of the newer Runbook for the HUD's update line, None while there is none, it was
+        put off or an update runs. action: "install" for a confirmed package, "package" for a system package,
+        else "download"."""
+        if not self.waiting_update or self.companion_update_busy:
+            return None
+        release, setup = self.waiting_update
+        if release.build <= self.put_off_update:
+            return None
+        action = "install" if setup is not None else "package" if PACKAGE_CHANNEL == "aur" else "download"
+        return release.build, (release_label(release.version), action)
+
+    def take_runbook_update(self):
+        """The update line's button: install a confirmed package (the Runbook restarts), else open its download
+        or, for a system package, name the package manager. The line leaves for this release either way."""
+        if not self.waiting_update or self.companion_update_busy:
+            return
+        release, setup = self.waiting_update
+        self.put_off_update = release.build
+        title = "Runbook update" if self.language == "en" else "Runbook-Update"
+        if setup is None:
+            self._offer_companion_download(title, release, confirmed=True)
+        else:
+            self._install_companion_update(title, release, setup)
+
+    def put_off_runbook_update(self):
+        """Hide the line for this release until the next start; a newer release brings it back sooner."""
+        if self.waiting_update:
+            self.put_off_update = self.waiting_update[0].build
 
     # Prompts --------------------------------------------------------------------------------------------------
     # Questions, notes and one-line forms in the look of the Blueprint planner's prompts.
@@ -4728,7 +4830,9 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         prompt.wait_window(prompt)
         return prompt.result[0] if prompt.result else None
 
-    def _offer_companion_download(self, title, release, *, install_failed=False):
+    def _offer_companion_download(self, title, release, *, install_failed=False, confirmed=False):
+        """Point to the download of a release that cannot install itself. confirmed: asked for with the HUD's
+        update line, so the download opens without another question."""
         english = self.language == "en"
         if release and PACKAGE_CHANNEL == "aur":
             # The package manager owns the files of a system install; a download would not replace them.
@@ -4755,8 +4859,9 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         else:
             question = ("The update check is unavailable. Open the download page?" if english else
                         "Die Updateprüfung ist gerade nicht verfügbar. Downloadseite öffnen?")
-        if not self.ask(title, question, parent=self._companion_dialog_parent(), accept=accept,
-                        cancel="Later" if english else "Später"):
+        if not (confirmed and release and not install_failed) and not self.ask(
+                title, question, parent=self._companion_dialog_parent(), accept=accept,
+                cancel="Later" if english else "Später"):
             return
         if IS_WINDOWS:
             platform = "windows-setup" if INSTALLED_BUILD else "windows-portable"
@@ -5216,6 +5321,23 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
             elif self.root.state() == "withdrawn":
                 self.root.iconify()
 
+    def _watch_closed_windows(self):
+        """Windows 11 keeps a caption tooltip ("Schließen") of a closed window on screen: clean up after each one."""
+        if hasattr(self.native, "hide_stale_tooltips"):
+            self.root.bind_class("Toplevel", "<Destroy>", self._window_closed, add="+")
+
+    def _window_closed(self, event):
+        """A window of the guide closed: hide a caption tooltip it left behind, at once and once more after the
+        tooltip delay, in case Windows showed it just before."""
+        hide = getattr(self.native, "hide_stale_tooltips", None)
+        if hide is None or event.widget.winfo_class() != "Toplevel":
+            return
+        for delay in (60, 600):
+            try:
+                self.root.after(delay, hide)
+            except tk.TclError:  # the guide itself is closing
+                return
+
     def callback_error(self, kind, value, trace):
         logging.error("Fehler im Runbook", exc_info=(kind, value, trace))
         if self.current:
@@ -5553,11 +5675,12 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
             self.auto_campaign_boss = ""
 
     def confirmed_checklist(self, snapshot):
-        if snapshot["character"] or snapshot["runId"] != "initial":
-            return snapshot
-        # The unnamed initial run is shared by unidentified characters across launches.
-        return {**snapshot, "checked": {key: True for key in snapshot["checked"]
-                                        if key in self.anonymous_checks or key.startswith("setup:")}}
+        if not snapshot["character"] and snapshot["runId"] == "initial":
+            # The unnamed initial run is shared by unidentified characters across launches.
+            snapshot = {**snapshot, "checked": {key: True for key in snapshot["checked"]
+                                                if key in self.anonymous_checks or key.startswith("setup:")}}
+        # Steps the account already unlocked count as done only in memory; the saved run keeps the real checks.
+        return {**snapshot, "checked": with_account_unlocks(snapshot["checked"])} if self.second_character else snapshot
 
     def check_item(self, ident, checked, *, live_tracker=False):
         if not self.checklist_enabled and not live_tracker:
@@ -5585,8 +5708,8 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         if not self.ask(title, message, parent=dialog, accept="Start new" if english else "Neu starten"):
             return
         try:
-            self.checklist = server.change_checklist({"action": "new", "character": self.checklist["character"],
-                                                       "runId": self.checklist["runId"]})
+            self.checklist = self.confirmed_checklist(server.change_checklist(
+                {"action": "new", "character": self.checklist["character"], "runId": self.checklist["runId"]}))
         except (OSError, ValueError):
             self.inform(title, "Could not start a new checklist." if english else
                         "Die neue Checkliste konnte nicht gestartet werden.", parent=dialog)
@@ -5945,6 +6068,64 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         if first:
             self.show_build_guide(first)
 
+    def convert_build_to_pob(self, parent=None):
+        """PoB2 converter: a build file or code in, a Path of Building 2 code out on the clipboard. Nothing is saved
+        among the Runbook's builds. Returns the conversion (also kept for the converter page) or None."""
+        from poe2_pob_export import pob_export
+
+        english = self.language == "en"
+        title = "PoB2 converter" if english else "PoB2-Konverter"
+        parent = parent or self.current.window
+        source = self.ask_build_source(title=title, accept="Convert" if english else "Umwandeln", message=(
+            "Paste a poe.ninja or PoB2 code, a Blueprint code or a Schmiedeplan short link, or choose a file: "
+            "Mobalytics ZIP, PoE2 build, Buildschmiede JSON or PoB2 XML." if english else
+            "Füge einen poe.ninja- oder PoB2-Code, einen Blueprint-Code oder einen Kurzlink aus dem Schmiedeplan ein "
+            "oder wähle eine Datei: Mobalytics-ZIP, PoE2-Build, Buildschmiede-JSON oder PoB2-XML."))
+        if source is None:
+            return None
+        kind, value = source
+        try:
+            plans = self.with_planner_gems(import_plans(value) if kind == "file" else import_text(value))
+            conversion = pob_export(plans)
+        except (OSError, ValueError) as error:
+            self.inform(title, str(error), parent=parent)
+            return None
+        conversion["name"] = " · ".join(plan.get("name") or "Build" for plan in plans)
+        self.pob_conversion = conversion
+        self.copy_pob_code(parent)
+        return conversion
+
+    def copy_pob_code(self, parent=None):
+        english = self.language == "en"
+        try:
+            window = (parent or self.current.window).winfo_toplevel()
+            window.clipboard_clear()
+            window.clipboard_append(self.pob_conversion["code"])
+        except tk.TclError:
+            self.current.flash("Could not copy." if english else "Kopieren fehlgeschlagen.")
+            return
+        self.current.flash("PoB2 code copied. In PoB2: Import/Export Build › Import from code." if english else
+                           "PoB2-Code kopiert. In PoB2: Import/Export Build › Import from code.")
+
+    def save_pob_file(self, parent=None):
+        """The last conversion as a PoB2 build file, by default in PoB2's own build folder where its list shows it."""
+        conversion = self.pob_conversion
+        english = self.language == "en"
+        folder = Path.home() / "Documents" / "Path of Building (PoE2)" / "Builds"
+        name = " ".join(re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", conversion["name"]).split()).strip(" .")[:80] or "Build"
+        path = filedialog.asksaveasfilename(
+            parent=parent or self.current.window, title="Save as PoB2 file" if english else "Als PoB2-Datei speichern",
+            initialdir=str(folder) if folder.is_dir() else None, initialfile=name + ".xml", defaultextension=".xml",
+            filetypes=[("Path of Building 2", "*.xml"), ("All files" if english else "Alle Dateien", "*")])
+        if not path:
+            return
+        try:
+            Path(path).write_bytes(conversion["xml"])
+        except OSError as error:
+            self.inform("Save as PoB2 file" if english else "Als PoB2-Datei speichern", str(error), parent=parent)
+            return
+        self.current.flash(f"Saved: {Path(path).name}" if english else f"Gespeichert: {Path(path).name}")
+
     def with_planner_gems(self, plans):
         """A PoB2 code without gems, as poe.ninja exports its characters, takes them from a Build Planner file."""
         from poe2_build_interchange import PLANNER_GEMS_PROMPT, needs_planner_gems, planner_gems
@@ -5961,13 +6142,13 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
             ("Build Planner", "*.build *.zip"), ("All files" if english else "Alle Dateien", "*")])
         return [planner_gems(plans[0], path)] if path else plans
 
-    def ask_build_source(self):
+    def ask_build_source(self, *, title=None, message=None, accept=None):
         """("code", text) for a pasted Blueprint code, short link or PoB2 code, ("file", path) for a build file."""
         from poe2_blueprint import is_code, short_link_key
 
         parent = self.current.window
         english = self.language == "en"
-        title = "Import build" if english else "Build importieren"
+        title = title or ("Import build" if english else "Build importieren")
         try:
             clipboard = parent.clipboard_get().strip()
         except tk.TclError:
@@ -5975,13 +6156,13 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         pob = re.fullmatch(r"[A-Za-z0-9_+/=-]{120,}", clipboard) is not None
         pasted = clipboard if is_code(clipboard) or short_link_key(clipboard) or pob else ""
 
-        prompt = self.show_prompt(title, (
+        prompt = self.show_prompt(title, message or (
             "Paste a Blueprint code, a Schmiedeplan short link or a PoB2 export code. Files work too: "
             "Buildschmiede JSON, PoE2 build, Mobalytics ZIP and PoB2 XML." if english else
             "Füge einen Blueprint-Code, einen Kurzlink aus dem Schmiedeplan oder einen PoB2-Exportcode ein. "
             "Dateien gehen auch: Buildschmiede-JSON, PoE2-Build, Mobalytics-ZIP und PoB2-XML."),
             parent=parent, fields=(("Code or short link" if english else "Code oder Kurzlink", pasted),),
-            accept="Import" if english else "Importieren", cancel="Cancel" if english else "Abbrechen",
+            accept=accept or ("Import" if english else "Importieren"), cancel="Cancel" if english else "Abbrechen",
             extra="Choose file …" if english else "Datei wählen …", width=540, wait=False)
         prompt.validate = lambda: bool(prompt.entries[0].get().strip())
         prompt.wait_window(prompt)
@@ -6134,6 +6315,8 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
                     self.current._open_market_item_check()
                 elif action == ITEM_COPY_ACTION and self.welcome is None:
                     self.check_hovered_item()
+                elif action == PRICE_CLOSE_ACTION:
+                    self.close_price_window()
                 elif action == 14:
                     self.open_lookup("market", subcategory="")
                 elif action in (15, 16):
@@ -6155,6 +6338,8 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
             # Pressed again while waiting: the new press starts over, its copy must not wait in vain.
             self.root.after_cancel(self.item_copy_job)
             self.item_copy_job = None
+        # The game was in front: the price window that opens hands the keyboard back to it when it closes.
+        self.price_from_game = True
         # The clipboard stays untouched: its copy counter (or its text) tells the fresh copy apart.
         sequence = self.native.clipboard_sequence()
         previous = self._clipboard_text()
@@ -6187,6 +6372,49 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
         else:
             # Nothing under the mouse: "Item prüfen" opens as before, ready for a pasted item.
             self.current._open_market_item_check()
+
+    def track_price_window(self, window):
+        """A price window opened: while one is open, Escape closes the newest, also with the game in front, and B
+        does on a controller."""
+        self.price_windows.append(window)
+        window.bind("<Destroy>", lambda event: self._price_window_gone(event, window), add="+")
+        if self.native and hasattr(self.native, "set_price_close"):
+            self.native.set_price_close(True)
+
+    def close_price_window(self):
+        while self.price_windows:
+            window = self.price_windows[-1]
+            if window.winfo_exists():
+                dialog = getattr(window, "trade_dialog", None)
+                dialog.close() if dialog is not None else window.destroy()
+                return
+            self.price_windows.pop()
+
+    def price_window_closed(self):
+        """A price window that held the keyboard closed. Windows hands the keyboard to the HUD then, and the next
+        item check would find the Runbook in front instead of the game: an item from the game gives it back."""
+        if self.price_from_game:
+            self.price_return = True
+
+    def _price_window_gone(self, event, window):
+        if event.widget is not window:
+            return
+        if window in self.price_windows:
+            self.price_windows.remove(window)
+        if not self.price_windows and not self.closed and self.price_settle_job is None:
+            # The detailed view replaces a small one in the same step: only a check that really ended counts.
+            self.price_settle_job = self.root.after_idle(self._price_windows_settled)
+
+    def _price_windows_settled(self):
+        self.price_settle_job = None
+        if self.price_windows or self.closed:
+            return
+        native = self.native
+        if native and hasattr(native, "set_price_close"):
+            native.set_price_close(False)
+            if self.price_return:
+                native.return_to_game()
+        self.price_from_game = self.price_return = False
 
     def _open_hotkey_tab(self, section):
         if self.welcome is not None:
@@ -6396,6 +6624,18 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
 
     def story_state(self, state):
         return state if self.late_act_guides else without_late_acts(state)
+
+    @property
+    def second_character(self):
+        """Second character mode: campaign steps the account already unlocked drop out of the guide."""
+        return getattr(self, "prefs", {}).get("second_character") is True
+
+    def set_second_character(self, enabled):
+        self.save_preferences(second_character=bool(enabled))
+        self.checklist = self.confirmed_checklist(server.checklist_snapshot(self.state))
+        if self.current is not None:
+            self.current.live_tracker_context = None
+            self.current.refresh_guide()
 
     def set_late_act_guides(self, enabled):
         self.save_preferences(late_act_guides=bool(enabled))
@@ -6707,7 +6947,13 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
     def save_hotkeys(self, fields):
         keys = {action: entry.get().strip() for action, entry in fields.items()}
         try:
-            bindings = self._active_bindings(timer_bindings(keys, lambda text: ui_text(text, self.language)))
+            parsed = timer_bindings(keys, lambda text: ui_text(text, self.language))
+            if not getattr(self.native, "controller_hotkeys", False) and (pad := next(
+                    (keys[action] for action, binding in parsed.items() if is_pad_binding(binding)), None)):
+                # Only the Windows backend reads a controller: elsewhere the key would be saved and do nothing.
+                raise ValueError(ui_text("Controller-Knöpfe gehen als Kürzel bisher nur unter Windows: {key}",
+                                         self.language).format(key=pad))
+            bindings = self._active_bindings(parsed)
             if self.native:
                 self.native.configure_hotkeys(bindings, strict=True)
             try:
@@ -6772,7 +7018,7 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
             self.root.after_cancel(self.appearance_save)
             self.flush_appearance()
         for job in (self.hotkey_job, self.update_job, self.panel_job, self.item_copy_job, self.search_focus_job,
-                    self.stream_job):
+                    self.stream_job, self.price_settle_job):
             if job:
                 self.root.after_cancel(job)
         self.current.close()
@@ -6803,6 +7049,7 @@ class StandaloneOverlay(OnboardingMixin, SettingsDialogMixin):
             self.startup_update_checked = True
             self._sync_appimage_menu_entry()
             self.check_companion_update()
+            self.update_check_job = self.root.after(UPDATE_CHECK_SECONDS * 1000, self._check_companion_update_hourly)
         self.term_tips.start()
         self.root.after(1500, self._warm_item_check)
 

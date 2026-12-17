@@ -1,6 +1,7 @@
 """Native Build Import Interface for importing, editing and displaying builds."""
 
 from copy import deepcopy
+from pathlib import Path
 import re
 import tkinter as tk
 from tkinter import filedialog, ttk
@@ -577,6 +578,51 @@ class BuildImportInterfaceWindow(BuildImportWorkspaceMixin, BuildImportPhaseRail
         self.window.clipboard_append(code)
         self.give_status(f"Blueprint-Code kopiert ({len(code)} Zeichen). Auf der Website beim Build-Import einfügen.",
                          f"Blueprint code copied ({len(code)} characters). Paste it into the website's build import.")
+
+    def pob_export(self):
+        """The plan as a Path of Building 2 build, one loadout per phase; None after an error."""
+        from poe2_pob_export import pob_export
+
+        if not self.prepare_save():
+            return None
+        try:
+            return pob_export(self.build)
+        except ValueError as error:
+            self.error(error)
+            return None
+
+    def copy_pob_code(self):
+        """The plan as a PoB2 code on the clipboard, for PoB2's Import from code."""
+        if not (result := self.pob_export()):
+            return
+        self.window.clipboard_clear()
+        self.window.clipboard_append(result["code"])
+        count = len(result["loadouts"])
+        self.give_status(f"PoB2-Code kopiert ({count} Loadout{'s' if count != 1 else ''}). "
+                         "In PoB2: Import/Export Build › Import from code.",
+                         f"PoB2 code copied ({count} loadout{'s' if count != 1 else ''}). "
+                         "In PoB2: Import/Export Build › Import from code.")
+
+    def export_pob_file(self):
+        """The plan as a PoB2 build file, by default in PoB2's build folder so its build list shows it."""
+        if not (result := self.pob_export()):
+            return
+        folder = Path.home() / "Documents" / "Path of Building (PoE2)" / "Builds"
+        basename = re.sub(r'[^\w -]', '_', self.build["name"]).strip(" .") or "Build"
+        file = filedialog.asksaveasfilename(parent=self.window, title=self.text("Als PoB2-Datei speichern",
+                                                                                "Save as PoB2 file"),
+                                            initialdir=str(folder) if folder.is_dir() else None,
+                                            defaultextension=".xml", initialfile=basename + ".xml",
+                                            filetypes=[("Path of Building 2", "*.xml")])
+        if not file:
+            return
+        try:
+            Path(file).write_bytes(result["xml"])
+        except OSError as error:
+            self.error(error)
+        else:
+            self.give_status("PoB2-Datei gespeichert. PoB2 zeigt sie in seiner Build-Liste.",
+                             "PoB2 file saved. PoB2 lists it among its builds.")
 
     def accept_import(self, reader):
         written = []

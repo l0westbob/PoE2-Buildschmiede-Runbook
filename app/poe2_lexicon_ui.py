@@ -452,6 +452,55 @@ def _league_related(guide, language, website, *, featured=False, compact=False):
     return [found[ident] for ident in ids if ident in found]
 
 
+def _map_related(record, language, website):
+    """Bosses of an Atlas map, or the maps of a boss, in the order of the entry (tools/build_map_lexicon.py)."""
+    ids = record.get("related") or ()
+    if record.get("section") != "maps" or not ids:
+        return None, []
+    found = _lineage_location_entries(ids, language, website)
+    items = [found[ident] for ident in ids if ident in found]
+    if record.get("kind") == "boss":
+        heading = (("Map", "Map", "Map") if len(items) == 1 else ("Maps", "Maps", "Maps"))
+    else:
+        heading = (("Boss", "Boss", "Boss") if len(items) == 1 else ("Bosse", "Bosse", "Bosses"))
+    return display_label(heading, language), items
+
+
+MAP_FACTS_HEADING = ("Werte", "Werte", "Stats")
+
+
+def _map_facts(record, language):
+    """Stat block of an Atlas map or boss (tools/build_map_lexicon.py): [(label, value)] and its note."""
+    if record.get("section") != "maps":
+        return [], ""
+    facts = [(localized_text(fact.get("label"), language), localized_text(fact.get("value"), language))
+             for fact in record.get("facts") or ()]
+    return [(label, value) for label, value in facts if label and value], localized_text(record.get("factsNote"), language)
+
+
+MAP_TARGET_HEADINGS = {"access": ("Zugang", "Zugang", "Access"), "drops": ("Besondere Drops", "Besondere Drops", "Special drops")}
+
+
+def _map_targets(record, language):
+    """Ways in and special drops of a boss (tools/build_map_lexicon.py) as catalogue entries: (heading, entries)."""
+    if record.get("section") != "maps" or not (record.get("access") or record.get("drops")):
+        return []
+    entries = {}
+    for entry in catalogue_entries(language, "items"):
+        if entry.target["facet"] in {"unique", "currency"}:
+            row = entry.target["row"]
+            entries.setdefault(("currency", row["currencyId"]) if row.get("currencyId") else ("unique", row["name"]), entry)
+    for entry in catalogue_entries(language, "nodes"):
+        if entry.target["facet"] == "support":
+            entries[("support", entry.target["ident"])] = entry
+    groups = []
+    for field, heading in MAP_TARGET_HEADINGS.items():
+        found = [entries[key] for target in record.get(field, ()) if (key := (target["kind"], target["ref"])) in entries]
+        if found:
+            groups.append((display_label(heading, language), found))
+    return groups
+
+
 def _lineage_location_entries(ids, language, website):
     locations = {ident: website[ident] for ident in ids if ident in website}
     return {entry.target["row"]["id"]: entry for entry in published_terms(language, locations)}
@@ -1231,6 +1280,33 @@ def _render_article(window, language, message, row, button, link, pages, *, pict
                     preview = (item.title, preview_summary(item, language), None, ref)
                     widget.detail_at_point = lambda x, y, preview=preview: (preview[0], preview)
                     window.app.term_tips.register(widget)
+    facts, facts_note = _map_facts(record, language) if group == "terms" else ([], "")
+    if facts:
+        with headed(display_label(MAP_FACTS_HEADING, language)):
+            for label, value in facts:
+                message(f"{label}: {value}")
+            if facts_note:
+                message(facts_note, tone="muted", points=9)
+    map_heading, map_items = (_map_related(record, language, window.app.website_lexicon()) if group == "terms"
+                              else (None, []))
+    if map_items:
+        with headed(map_heading):
+            controls = row()
+            for item in map_items:
+                widget = button(controls, item.title, lambda item=item: window._pick_lookup(item))
+                widget.configure(fg=window.theme.accent, wraplength=window.layout.px(220), justify="left")
+                preview = (item.title, preview_summary(item, language), None, None)
+                widget.detail_at_point = lambda x, y, preview=preview: (preview[0], preview)
+                window.app.term_tips.register(widget)
+    for heading, items in (_map_targets(record, language) if group == "terms" else ()):
+        with headed(heading):
+            controls = row()
+            for item in items:
+                widget = button(controls, item.title, lambda item=item: window._pick_lookup(item))
+                widget.configure(fg=window.theme.accent, wraplength=window.layout.px(220), justify="left")
+                if button_art:
+                    _, ref = lexicon_entry_visual(item)
+                    button_art(widget, ref, 22)
     for heading, items in _preview_related(entry, language):
         with headed(heading):
             controls = row()

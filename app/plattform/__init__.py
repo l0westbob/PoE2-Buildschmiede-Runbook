@@ -76,10 +76,16 @@ class NativeOverlay(Protocol):
     def set_wheel_target(self, owner, rect, exclude=None, *, hover_window=None) -> None: ...
     def start_hotkeys(self, queue) -> None: ...
     def configure_hotkeys(self, bindings, *, strict=False) -> None: ...
+    controller_hotkeys: bool  # controller combinations (poe2_hotkeys.PAD_KEY) work as hotkeys; Windows: XInput
+    def controller_buttons(self) -> int | None: ...  # held controller buttons for the options, None: no controller
     game_chat_hotkey: bool  # keys can be sent to the focused game (/hideout, item copy)
     def allow_item_copy(self) -> None: ...  # the guide noted the clipboard: send the game's Ctrl+C now
     def clipboard_sequence(self) -> int | None: ...  # changes with every copy, None: compare the text
     def item_copy_busy(self) -> bool: ...  # still waiting for the player's keys or trying the copy again
+    # A price window is open: Escape with the game in front (Windows: any other program, and B on a controller)
+    # sends poe2_hotkeys.PRICE_CLOSE_ACTION.
+    def set_price_close(self, active) -> None: ...
+    def return_to_game(self) -> None: ...  # a price window that held the keyboard closed: the game gets it back
     def style_dialog(self, window, *, palette=None) -> None: ...
     def style_popup(self, window, *, border=None) -> None: ...  # rounded corners of a borderless popup menu
     def repaint_changed_only(self, window) -> None: ...  # no full repaint of a window on each size change

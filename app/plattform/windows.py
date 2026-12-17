@@ -20,7 +20,9 @@ from .windows_panel_ocr import WindowsPanelOCR
 from .windows_shell import CommandEvents, TrayIcon, set_jump_list
 from poe2_hotkeys import HUD_HOTKEYS, timer_bindings  # noqa: F401  (re-exported for older imports)
 from poe2_hotkeys import (HIDEOUT_ACTION, HIDEOUT_COMMAND, ITEM_CHECK_ACTION, ITEM_COPY_ACTION, ITEM_COPY_WAIT,
-                         HideoutHotkey, HotkeyRegistrationError, HotkeyUpdates, KEYPAD_ENTER, SYMBOL_KEY)
+                         HideoutHotkey, HotkeyRegistrationError, HotkeyUpdates, KEYPAD_ENTER, PAD_KEY, PAD_KNOWN,
+                         PAD_MASK, PAD_TRIGGERS, PRICE_CLOSE_ACTION, PRICE_CLOSE_KEY, PadPresses, SYMBOL_KEY,
+                         pad_close_pressed)
 from poe2_overlay_version import APP_NAME, BUILD, BUILD_LABEL, LEGACY_WINDOW_TITLES, running_guide_build
 
 
@@ -29,7 +31,11 @@ CF_DIB = 8
 CF_HDROP = 15
 CF_DIBV5 = 17
 GUIDE_WINDOWS = LEGACY_WINDOW_TITLES | {APP_NAME, f"{APP_NAME} – Kampagne", f"{APP_NAME} – Endgame & Atlas"}
+# Window classes of tooltips: Windows 11 caption buttons ("Schließen") and the common controls.
+TOOLTIP_CLASSES = frozenset({"MicrosoftWindowsTooltip", "tooltips_class32"})
 WINDOW_PIXELS_LIMIT = 3840 * 2160  # largest window the HUD's OBS browser source reads
+# Hotkey id of Escape while a price window is open; the ids of the player's own shortcuts stay below it.
+PRICE_CLOSE_IDENT = 0xBFFF
 
 
 def _bind(dll, name, result, *args):
@@ -122,6 +128,53 @@ class InputEvent(c.Structure):
     _fields_ = [("kind", w.DWORD), ("payload", Payload)]
 
 
+class XInputState(c.Structure):
+    # XINPUT_STATE with its XINPUT_GAMEPAD written out.
+    _fields_ = [("packet", w.DWORD), ("buttons", w.WORD), ("left_trigger", w.BYTE), ("right_trigger", w.BYTE),
+                ("thumb_lx", w.SHORT), ("thumb_ly", w.SHORT), ("thumb_rx", w.SHORT), ("thumb_ry", w.SHORT)]
+
+
+class ControllerReader:
+    """Buttons held on the XInput controllers: Xbox and compatible pads, PlayStation pads through a driver such as
+    DS4Windows. Steam Input probably translates only inside the game's own process (unchecked). Reading never takes
+    the buttons from the game. Empty slots are asked again only every few seconds, since XInput answers them slowly."""
+
+    TRIGGER_THRESHOLD = 30  # XINPUT_GAMEPAD_TRIGGER_THRESHOLD
+    RESCAN = 2.0
+
+    def __init__(self):
+        self.get_state = None
+        for name in ("xinput1_4", "xinput9_1_0", "xinput1_3"):
+            try:
+                self.get_state = _bind(c.WinDLL(name), "XInputGetState", w.DWORD, w.DWORD, c.POINTER(XInputState))
+                break
+            except (OSError, AttributeError):
+                continue
+        self.connected = set()
+        self.next_scan = 0.0
+
+    def buttons(self):
+        """Mask of the buttons held on any controller (PAD_BUTTONS bits), None without XInput."""
+        if self.get_state is None:
+            return None
+        now = time.monotonic()
+        slots = tuple(self.connected)
+        if now >= self.next_scan:
+            self.next_scan = now + self.RESCAN
+            slots = range(4)
+        state = XInputState()
+        held = 0
+        for slot in slots:
+            if self.get_state(slot, c.byref(state)) == 0:  # ERROR_SUCCESS
+                self.connected.add(slot)
+                held |= state.buttons
+                held |= PAD_TRIGGERS[0] if state.left_trigger > self.TRIGGER_THRESHOLD else 0
+                held |= PAD_TRIGGERS[1] if state.right_trigger > self.TRIGGER_THRESHOLD else 0
+            else:
+                self.connected.discard(slot)
+        return held & PAD_KNOWN
+
+
 class WindowsOverlay:
     color_key = True  # the HUD's TRANSPARENT colour is invisible and lets clicks through
     COLOR_KEY = 0x00010101
@@ -135,7 +188,10 @@ class WindowsOverlay:
     game_panel_detection = True
     boss_fight_detection = True
     controller_panel_detection = True
+    controller_hotkeys = True
     game_chat_hotkey = True
+    price_close_active = False  # a price window is open: Escape and B close it, see set_price_close
+    last_game = None  # the game window the last item check copied from
 
     def __init__(self):
         user = c.WinDLL("user32", use_last_error=True)
@@ -187,11 +243,17 @@ class WindowsOverlay:
         self.window_enum_proc = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
         self.enum_windows = _bind(user, "EnumWindows", w.BOOL, self.window_enum_proc, w.LPARAM)
         self.window_pid = _bind(user, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
+        self.window_visible = _bind(user, "IsWindowVisible", w.BOOL, w.HWND)
+        self.class_name = _bind(user, "GetClassNameW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
+        self.show_window = _bind(user, "ShowWindow", w.BOOL, w.HWND, c.c_int)
         self.open_process = _bind(kernel, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
         self.process_image = _bind(kernel, "QueryFullProcessImageNameW", w.BOOL, w.HANDLE, w.DWORD, w.LPWSTR,
                                    c.POINTER(w.DWORD))
         self.window_title = _bind(user, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
         self.foreground_window = _bind(user, "GetForegroundWindow", w.HWND)
+        self.set_foreground = _bind(user, "SetForegroundWindow", w.BOOL, w.HWND)
+        self.is_window = _bind(user, "IsWindow", w.BOOL, w.HWND)
+        self.is_iconic = _bind(user, "IsIconic", w.BOOL, w.HWND)
         self.client_rect = _bind(user, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
         self.client_to_screen = _bind(user, "ClientToScreen", w.BOOL, w.HWND, c.POINTER(w.POINT))
         self._panel_ocr = WindowsPanelOCR()
@@ -224,6 +286,8 @@ class WindowsOverlay:
         self.item_copy_ready = Event()
         self.item_copy_state = False
         self.wheel_target = None
+        self.pad_buttons = 0  # held controller buttons as the hotkey thread last read them
+        self._pad_capture = None  # reader for the options' hotkey fields, on the Tk thread
 
     def claim(self):
         deadline = time.monotonic() + 4
@@ -316,6 +380,25 @@ class WindowsOverlay:
 
         self.enum_windows(find_window, 0)
         return windows
+
+    def hide_stale_tooltips(self):
+        """Hide the tooltips this process still shows. Windows 11 leaves a caption button's tooltip ("Schließen")
+        on screen when its window closes while the tooltip shows, until the mouse finds another caption button."""
+        own, stale = os.getpid(), []
+
+        @self.window_enum_proc
+        def visit(hwnd, _):
+            pid = w.DWORD()
+            if self.window_pid(hwnd, c.byref(pid)) and pid.value == own and self.window_visible(hwnd):
+                name = c.create_unicode_buffer(64)
+                if self.class_name(hwnd, name, len(name)) and name.value in TOOLTIP_CLASSES:
+                    stale.append(hwnd)
+            return True
+
+        self.enum_windows(visit, 0)
+        for hwnd in stale:
+            self.show_window(hwnd, 0)  # SW_HIDE; the tooltip shows again on the next hover
+        return len(stale)
 
     def _request_guide_close(self, pid):
         window = self._guide_windows({pid}).get(pid)
@@ -559,6 +642,32 @@ class WindowsOverlay:
 
     def allow_item_copy(self):
         self.item_copy_ready.set()
+
+    def set_price_close(self, active):
+        self.price_close_active = bool(active)
+
+    def return_to_game(self):
+        """The price window of an item from the game closed: the game takes the keyboard back, which Windows would
+        otherwise hand to the HUD. Only while a Runbook window has it, never away from another program."""
+        game = self.last_game
+        if game and self._own_foreground() and self.is_window(game) and not self.is_iconic(game):
+            self.set_foreground(game)
+
+    def _own_foreground(self):
+        pid = w.DWORD()
+        hwnd = self.foreground_window()
+        return bool(hwnd) and self.window_pid(hwnd, c.byref(pid)) != 0 and pid.value == os.getpid()
+
+    def _item_copy_target(self):
+        """The game the item check copies from: the one in front, or, while its price window holds the keyboard,
+        the game the last item came from. The copy then brings the game forward first."""
+        if target := self._focused_game_chat():
+            return target
+        game = self.last_game
+        if (game and self.price_close_active and self._own_foreground() and self.is_window(game)
+                and not self.is_iconic(game)):
+            return game
+        return None
 
     def clipboard_sequence(self):
         return int(self.clipboard_number())
@@ -809,6 +918,12 @@ class WindowsOverlay:
         else:
             self.extra_hotkeys = dict(bindings)
 
+    def controller_buttons(self):
+        """Controller buttons held right now, for a hotkey field in the options. None without XInput."""
+        if self._pad_capture is None:
+            self._pad_capture = ControllerReader()
+        return self._pad_capture.buttons()
+
     def _resolve_hotkey(self, modifiers, key, layout):
         if key < KEYPAD_ENTER:
             return modifiers, key
@@ -828,6 +943,15 @@ class WindowsOverlay:
         try:
             for action, raw in wanted.items():
                 changed = strict and previous.get(action) != raw
+                if raw[1] >= PAD_KEY:
+                    # Controller buttons have no Windows hotkey: the hotkey thread reads them like the fallback keys.
+                    if raw in seen:
+                        if changed or strict:
+                            raise HotkeyRegistrationError("duplicate", action)
+                        continue
+                    seen.add(raw)
+                    polled[action] = raw
+                    continue
                 binding = self._resolve_hotkey(*raw, layout)
                 if binding is None or binding in seen:
                     reason = "layout" if binding is None else "duplicate"
@@ -842,7 +966,7 @@ class WindowsOverlay:
                 if not changed and fallback.get(action) == binding:
                     polled[action] = binding
                     continue
-                ident = next(value for value in range(0x100, 0xC000)
+                ident = next(value for value in range(0x100, PRICE_CLOSE_IDENT)
                              if value not in registered and value not in installed)
                 modifiers, key = binding
                 if self.register(None, ident, modifiers | 0x4000, key):  # MOD_NOREPEAT
@@ -899,11 +1023,20 @@ class WindowsOverlay:
 
         def copy_item(target):
             nonlocal copy_check
+            if self.foreground_window() != target and self._own_foreground():
+                # The price window holds the keyboard: the game comes forward again and takes the Ctrl+C.
+                self.set_foreground(target)
+                time.sleep(.05)
             before = self._copy_game_item(target, registered)
-            copy_check = None if before is None else (target, before, time.monotonic() + .45)
+            if before is not None:
+                self.last_game = target
+            copy_check = None if before is None else (target, before, time.monotonic() + .45, False)
 
-        item_copy = HideoutHotkey(self._focused_game_chat, self._chat_keys_released, copy_item, self.item_copy_ready,
+        item_copy = HideoutHotkey(self._item_copy_target, self._chat_keys_released, copy_item, self.item_copy_ready,
                                   ITEM_COPY_WAIT)
+        pads, pad_presses = None, PadPresses()
+        # Escape while a price window is open: "hotkey" registered, "polled" when another program holds it.
+        close_key, close_down = None, True
 
         def notify(action, key):
             if action == HIDEOUT_ACTION:
@@ -943,12 +1076,46 @@ class WindowsOverlay:
                 if result is not None:
                     self.extra_hotkeys = wanted
                     result.set_result(None)
+                pad_masks = {action: key & PAD_MASK for action, (_, key) in fallback.items() if key >= PAD_KEY}
+                closing = self.price_close_active
+                if pad_masks or closing:
+                    # An open price window reads the controller too: B closes it.
+                    pads = pads or ControllerReader()
+                    last_pad, self.pad_buttons = self.pad_buttons, pads.buttons() or 0
+                    for action in pad_presses.update(pad_masks, self.pad_buttons):
+                        notify(action, fallback[action][1])
+                    if closing and pad_close_pressed(last_pad, self.pad_buttons, pad_masks):
+                        queue.put(PRICE_CLOSE_ACTION)
+                elif self.pad_buttons or pad_presses.masks:
+                    # Without controller bindings the last read buttons would hold a keyboard item check back.
+                    self.pad_buttons, pad_presses = 0, PadPresses()
                 for ident, (mods, key) in fallback.items():
+                    if key >= PAD_KEY:
+                        continue
                     held = bool(self.key_state(key) & 0x8000)
                     if held and not down[ident] and self._modifiers() == mods:
                         notify(ident, key)
                     down[ident] = held
+                # Escape closes the price window in the game or another program, and the game does not see it. In
+                # the Runbook's own windows Tk takes Escape, so a field or a dropdown closes first.
+                wanted_close = (closing and (0, PRICE_CLOSE_KEY) not in bindings.values()
+                                and not self._own_foreground())
+                if wanted_close and close_key is None:
+                    close_key = "hotkey" if self.register(None, PRICE_CLOSE_IDENT, 0x4000, PRICE_CLOSE_KEY) else "polled"
+                    close_down = True  # an Escape held from before does not count
+                elif not wanted_close and close_key is not None:
+                    if close_key == "hotkey":
+                        self.unregister(None, PRICE_CLOSE_IDENT)
+                    close_key = None
+                if close_key == "polled":
+                    held = bool(self.key_state(PRICE_CLOSE_KEY) & 0x8000)
+                    if held and not close_down and not self._modifiers():
+                        queue.put(PRICE_CLOSE_ACTION)
+                    close_down = held
                 while self.peek(c.byref(message), None, 0x0312, 0x0312, 1):  # WM_HOTKEY, PM_REMOVE
+                    if int(message.wParam) == PRICE_CLOSE_IDENT:
+                        queue.put(PRICE_CLOSE_ACTION)
+                        continue
                     binding = registered.get(int(message.wParam))
                     if binding:
                         notify(binding[0], binding[1][1])
@@ -961,12 +1128,13 @@ class WindowsOverlay:
                 else:
                     item_copy.pending = None
                 if copy_check is not None:
-                    target, before, deadline = copy_check
-                    if self.clipboard_number() != before:
+                    target, before, deadline, retried = copy_check
+                    if self.clipboard_number() != before or retried and time.monotonic() >= deadline:
                         copy_check = None
                     elif time.monotonic() >= deadline:
-                        # The game missed the copy, for example during a frame hitch: one more try.
-                        copy_check = None
+                        # The game missed the copy, for example during a frame hitch: one more try, and the guide
+                        # waits as long again for it.
+                        copy_check = target, before, time.monotonic() + .45, True
                         self._copy_game_item(target, registered)
                 self.item_copy_state = item_copy.pending is not None or copy_check is not None
                 if hook:
@@ -979,12 +1147,16 @@ class WindowsOverlay:
                 self.unhook_mouse(hook)
             for ident in registered:
                 self.unregister(None, ident)
+            if close_key == "hotkey":
+                self.unregister(None, PRICE_CLOSE_IDENT)
 
     def _modifiers(self):
         flags = sum(mask for key, mask in ((0x12, 1), (0x11, 2), (0x10, 4)) if self.key_state(key) & 0x8000)
         return flags | (8 if (self.key_state(0x5B) | self.key_state(0x5C)) & 0x8000 else 0)
 
     def _chat_keys_released(self, key):
+        if key >= PAD_KEY:
+            return not (self.pad_buttons & key & PAD_MASK or self._modifiers())
         return not (self.key_state(key) & 0x8000 or self._modifiers())
 
     def close(self):
