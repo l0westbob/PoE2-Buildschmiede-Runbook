@@ -7,6 +7,7 @@ What this backend provides:
 - click-through: NSWindow.ignoresMouseEvents, switched while the pointer moves on and off the guide's buttons,
 - global hotkeys: Carbon RegisterEventHotKey, which needs no accessibility permission,
 - keys for the game (/hideout, item copy): Quartz events, which need that permission,
+- controller buttons as hotkeys: GameController, read while the game is in front (macOS 11.3),
 - game panels and boss fights: a picture of the game window (screen recording permission), read by Vision,
 - monitor and work area: NSScreen,
 - menu bar icon: NSStatusItem, as the guide has no Dock icon,
@@ -40,8 +41,9 @@ from plattform import (CLIPBOARD_IMAGE_MAX_BYTES, CLIPBOARD_IMAGE_MAX_PIXELS, cl
                         clipboard_image_png, game_boss_header_region, game_panel_header_height, is_poe2_window,
                         panel_bitmap)
 from poe2_hotkeys import (HIDEOUT_ACTION, HIDEOUT_COMMAND, ITEM_CHECK_ACTION, ITEM_COPY_ACTION, ITEM_COPY_WAIT,
-                          HideoutHotkey, HotkeyRegistrationError, KEYPAD_ENTER, PRICE_CLOSE_ACTION, PRICE_CLOSE_KEY,
-                          SYMBOL_KEY)
+                          HideoutHotkey, HotkeyRegistrationError, KEYPAD_ENTER, PAD_KEY, PAD_KNOWN, PAD_MASK,
+                          PAD_TRIGGERS, PRICE_CLOSE_ACTION, PRICE_CLOSE_KEY, PadPresses, SYMBOL_KEY, is_pad_binding,
+                          pad_close_pressed)
 from poe2_overlay_version import APP_NAME, BUILD, BUILD_LABEL, running_guide_build
 
 FRAMEWORKS = "/System/Library/Frameworks/{0}.framework/{0}"
@@ -80,6 +82,17 @@ COPY_KEY_GAP = .03  # the game reads a modifier as let go if its key follows at 
 COPY_RETRY = .45  # seconds the game gets to copy before the keys are sent once more
 GAME_FRONT_WAIT = .5  # seconds the game gets to come forward for an item check from a price window
 GAME_FRONT_SETTLE = .05  # seconds the game gets after it came forward, before it is sent keys
+# Where GCExtendedGamepad keeps the buttons of poe2_hotkeys.PAD_BUTTONS. A and B are the lower and the right one of
+# the four, as on an Xbox pad; "Options" is the button left of the middle (View, Share), "Menu" the one right of it.
+PAD_INPUTS = (
+    (0x0001, ("dpad", "up")), (0x0002, ("dpad", "down")), (0x0004, ("dpad", "left")), (0x0008, ("dpad", "right")),
+    (0x0010, ("buttonMenu",)), (0x0020, ("buttonOptions",)),
+    (0x0040, ("leftThumbstickButton",)), (0x0080, ("rightThumbstickButton",)),
+    (0x0100, ("leftShoulder",)), (0x0200, ("rightShoulder",)),
+    (0x1000, ("buttonA",)), (0x2000, ("buttonB",)), (0x4000, ("buttonX",)), (0x8000, ("buttonY",)),
+    (PAD_TRIGGERS[0], ("leftTrigger",)), (PAD_TRIGGERS[1], ("rightTrigger",)),
+)
+TRIGGER_HELD = .12  # how far a trigger is pulled to count, as XInput's threshold of 30 in 255
 CHAT_OPENS = .03  # seconds the chat gets to open
 HOTKEY_PAUSE = .5  # seconds one of the guide's hotkeys stays off after the guide typed its key
 WINDOWS_ON_SCREEN = 1 | 16  # kCGWindowListOptionOnScreenOnly, kCGWindowListExcludeDesktopElements
@@ -688,9 +701,61 @@ def leave_dock():
     tkinter.Tk.__init__ = init
 
 
+class ControllerReader:
+    """Buttons held on the controllers macOS knows through GameController: Xbox, PlayStation and Switch Pro pads and
+    those made for Apple devices. Steam Input probably translates only inside the game's own process (unchecked).
+    Reading never takes the buttons from the game. macOS hands them to a program in the background only if it asks,
+    which macOS 11.3 brought: the guide reads them while the game is in front."""
+
+    @staticmethod
+    def available():
+        try:
+            _framework("GameController")
+        except OSError:
+            return False
+        kind = _class("GCController")
+        return bool(kind) and send(kind, "respondsToSelector:", _selector("setShouldMonitorBackgroundEvents:"),
+                                   result=c.c_bool, arguments=(c.c_void_p,))
+
+    def __init__(self):
+        self.kind = _class("GCController")
+        with _pool():
+            send(self.kind, "setShouldMonitorBackgroundEvents:", True, result=None, arguments=(c.c_bool,))
+            send(self.kind, "controllers")  # macOS starts looking for controllers; they show up a moment later
+
+    @staticmethod
+    def held(gamepad):
+        """Mask of the buttons held on one GCExtendedGamepad (PAD_BUTTONS bits)."""
+        mask = 0
+        for bit, path in PAD_INPUTS:
+            button = gamepad
+            for name in path:
+                button = send(button, name) if button else None
+            if not button:
+                continue  # a pad without this button
+            if bit in PAD_TRIGGERS:
+                pressed = send(button, "value", result=c.c_float) > TRIGGER_HELD
+            else:
+                pressed = send(button, "isPressed", result=c.c_bool)
+            if pressed:
+                mask |= bit
+        return mask
+
+    def buttons(self):
+        """Mask of the buttons held on any controller, 0 without one."""
+        held = 0
+        with _pool():
+            pads = send(self.kind, "controllers")
+            for index in range(send(pads, "count", result=c.c_ulong)):
+                gamepad = send(send(pads, "objectAtIndex:", index, arguments=(c.c_ulong,)), "extendedGamepad")
+                if gamepad:
+                    held |= self.held(gamepad)
+        return held & PAD_KNOWN
+
+
 class MacOverlay:
     color_key = False  # AppKit has no colour key for Tk windows: opaque HUD, input switched by the pointer
-    controller_hotkeys = False  # not yet: controller combinations stay saved but unused (GameController reads them)
+    controller_hotkeys = False  # set in __init__ by what this macOS offers
     game_chat_hotkey = True  # macOS asks for the accessibility permission when the first key is due
     price_close_active = False  # a price window is open: Escape in game closes it, see set_price_close
     last_game = None  # process id of the game the last item check copied from
@@ -730,6 +795,11 @@ class MacOverlay:
         self.copy_due = None  # (game, deadline): the copy waits until the game came forward
         self.copy_check = None  # (game, clipboard count before, end of this try, second try)
         self.close_key = None  # (EventHotKeyRef, hot key id) of Escape while a price window is open, () if taken
+        self.controller_hotkeys = ControllerReader.available()
+        self.pads = None  # ControllerReader, made when a controller is first asked for
+        self.pad_bindings = {}  # action -> (0, PAD_KEY | button mask): hotkeys on controller buttons, read by the poll
+        self.pad_presses = PadPresses()
+        self.pad_buttons = 0  # held controller buttons as the poll last read them
         quartz = _framework("CoreGraphics")
         self.boss_fight_detection = all(hasattr(quartz, name) for name in (
             "CGWindowListCreateImage", "CGWindowListCopyWindowInfo", "CGPreflightScreenCaptureAccess"))
@@ -1583,11 +1653,14 @@ class MacOverlay:
                             "Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen.")
         return False
 
-    @staticmethod
-    def _keys_released(code):
-        """True once the hotkey's key and every modifier are let go: they would join the keys the guide types."""
-        held = code is not None and _bind(_framework("CoreGraphics"), "CGEventSourceKeyState", c.c_bool, c.c_int32,
-                                          c.c_uint16)(0, code)  # kCGEventSourceStateCombinedSessionState
+    def _keys_released(self, code):
+        """True once the hotkey's key (or controller buttons) and every modifier are let go: they would join the
+        keys the guide types."""
+        if code is not None and code >= PAD_KEY:
+            held = bool(self.pad_buttons & code & PAD_MASK)
+        else:
+            held = code is not None and _bind(_framework("CoreGraphics"), "CGEventSourceKeyState", c.c_bool,
+                                              c.c_int32, c.c_uint16)(0, code)  # ...CombinedSessionState
         return not held and not send(_class("NSEvent"), "modifierFlags", result=c.c_ulong) & MODIFIER_FLAGS
 
     def _type(self, target, strokes, gap):
@@ -1642,7 +1715,8 @@ class MacOverlay:
         return self._type(target, [(letter, COMMAND_KEY, None)], COPY_KEY_GAP)
 
     def _serve_game_keys(self):
-        actions = self.hotkey_actions.values()
+        self._serve_controller()
+        actions = {*self.hotkey_actions.values(), *self.pad_bindings}
         for action, hotkey in ((HIDEOUT_ACTION, self.hideout), (ITEM_CHECK_ACTION, self.item_copy)):
             if action in actions:
                 hotkey.poll()
@@ -1682,8 +1756,32 @@ class MacOverlay:
                 self._unregister(self.close_key[0])
             self.close_key = None
 
+    def _controllers(self):
+        """The reader of the controllers, None where macOS does not hand their buttons to the guide."""
+        if self.pads is None and self.controller_hotkeys:
+            self.pads = ControllerReader()
+        return self.pads
+
     def controller_buttons(self):
-        return None  # see controller_hotkeys
+        """Controller buttons held right now, for a hotkey field in the options. None without GameController."""
+        reader = self._controllers()
+        return reader.buttons() if reader else None
+
+    def _serve_controller(self):
+        """Run the actions of the controller combinations just pressed. Controller buttons are no Carbon hotkey:
+        the poll reads them, and the game still sees them."""
+        masks = {action: key & PAD_MASK for action, (_, key) in self.pad_bindings.items()}
+        closing = self.price_close_active and self.queue is not None
+        if (masks or closing) and (reader := self._controllers()):
+            # An open price window reads the controller too: B closes it.
+            last, self.pad_buttons = self.pad_buttons, reader.buttons()
+            for action in self.pad_presses.update(masks, self.pad_buttons):
+                self._hotkey_action(action, self.pad_bindings[action][1])
+            if closing and pad_close_pressed(last, self.pad_buttons, masks):
+                self.queue.put(PRICE_CLOSE_ACTION)
+        elif self.pad_buttons or self.pad_presses.masks:
+            # Without controller bindings the last read buttons would hold a keyboard item check back.
+            self.pad_buttons, self.pad_presses = 0, PadPresses()
 
     def _register(self, key):
         """(EventHotKeyRef, hot key id) of a newly registered (key code, modifiers), None if it is taken."""
@@ -1707,11 +1805,18 @@ class MacOverlay:
         """
         layout = keyboard_layout()
         previous = self.hotkey_bindings
-        wanted, added = {}, {}
+        wanted, added, pads = {}, {}, {}
         for action, raw in bindings.items():
             changed = strict and previous.get(action) != raw
-            key = mac_hotkey(*raw, layout)
-            reason = "layout" if key is None else "duplicate" if key in wanted else None
+            if is_pad_binding(raw):
+                # Controller buttons: read by the poll, see _serve_controller.
+                if raw not in pads.values():
+                    pads[action] = raw
+                    continue
+                key, reason = None, "duplicate"
+            else:
+                key = mac_hotkey(*raw, layout)
+                reason = "layout" if key is None else "duplicate" if key in wanted else None
             if reason is None and key not in self.hotkeys:
                 if registered := self._register(key):
                     added[key] = registered
@@ -1731,6 +1836,7 @@ class MacOverlay:
             self._unregister(self.hotkeys.pop(key)[0])
         self.hotkeys.update(added)
         self.hotkey_actions = {self.hotkeys[key][1]: action for key, action in wanted.items()}
+        self.pad_bindings = pads if self.controller_hotkeys else {}
         self.hotkey_bindings = dict(bindings)
 
     def close(self):

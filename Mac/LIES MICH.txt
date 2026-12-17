@@ -48,6 +48,13 @@ andere.
 
 Die Hotkeys selbst brauchen keine Freigabe unter Datenschutz & Sicherheit.
 
+Tastenkürzel lassen sich auch auf Controller-Knöpfe legen: unter Optionen →
+Tastenkürzel ein Feld anklicken und die Knöpfe gemeinsam drücken, etwa
+LB+A. Das Spiel sieht die Knöpfe trotzdem. Ist ein Preisfenster offen,
+schließt B es. Das Runbook liest die Controller, die macOS selbst
+unterstützt, etwa von Xbox und PlayStation. Nötig ist macOS 11.3 oder
+neuer.
+
 FREIGABEN
 
 Zwei Funktionen brauchen eine Freigabe unter Systemeinstellungen →
@@ -87,7 +94,8 @@ Im Spiel erprobt sind /hideout, „Item prüfen“ per Taste und die Erkennung
 des Inventars. Noch nicht im Spiel erprobt sind die Erkennung von
 Bosskämpfen, der Start über das eigene Programm und die Neuerungen aus
 v.1.3 am Preisfenster: Escape schließt es, während PoE2 im Vordergrund
-ist, und die Tastatur geht danach zurück ans Spiel.
+ist, und die Tastatur geht danach zurück ans Spiel. Die Controller-Kürzel
+sind noch mit keinem echten Controller erprobt.
 
 UNTERSCHIEDE ZU WINDOWS
 
@@ -98,7 +106,6 @@ UNTERSCHIEDE ZU WINDOWS
 • Scrollen mit dem Mausrad funktioniert im Bearbeitungsmodus (F9).
 • /hideout, „Item prüfen“ im Spiel und die Erkennung von Spielfenstern
   und Bosskämpfen brauchen je eine Freigabe, siehe FREIGABEN.
-• Controller-Knöpfe als Tastenkürzel gibt es bisher nur unter Windows.
 • Das Runbook hat kein Symbol im Dock: Nur so blendet macOS es über einem
   Spiel im Vollbild ein. Dafür sitzt sein Symbol in der Menüleiste: Ein
   Klick öffnet ein Menü mit Anzeigen, Optionen und Beenden. F8 zeigt und
