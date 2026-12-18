@@ -90,18 +90,18 @@ ein.
   lässt sich die Erkennung unter Optionen → Spiel → Automatische
   Sichtbarkeit.
 
-Im Spiel erprobt sind /hideout, „Item prüfen“ per Taste und die Erkennung
-des Inventars. Noch nicht im Spiel erprobt sind die Erkennung von
-Bosskämpfen, der Start über das eigene Programm und die Neuerungen aus
-v.1.3 am Preisfenster: Escape schließt es, während PoE2 im Vordergrund
-ist, und die Tastatur geht danach zurück ans Spiel. Die Controller-Kürzel
-sind noch mit keinem echten Controller erprobt.
+Im Spiel erprobt sind /hideout, „Item prüfen“ per Taste, die Erkennung
+von Lagertruhe, Inventar und Gem-Fenster und der Start über das eigene
+Programm. Noch nicht im Spiel erprobt sind die Erkennung von Bosskämpfen
+und die Neuerungen aus v.1.3 am Preisfenster: Escape schließt es, während
+PoE2 im Vordergrund ist, und die Tastatur geht danach zurück ans Spiel.
+Die Controller-Kürzel sind noch mit keinem echten Controller erprobt.
 
 Blendet sich die Spielansicht von selbst wieder ein, etwa nach dem
-Schließen des Inventars, bleibt die Tastatur beim Spiel. Nach vorn kommt
-das Runbook nur durch einen Klick oder für ein Fenster, das die Tastatur
-braucht, wie die Suche, die Notizen oder die Optionen. Das ist ohne Spiel
-gemessen und im Spiel noch nicht erprobt.
+Schließen des Inventars, bleibt die Tastatur beim Spiel. Das ist im Spiel
+erprobt. Nach vorn kommt das Runbook nur durch einen Klick oder für ein
+Fenster, das die Tastatur braucht, wie die Suche, die Notizen oder die
+Optionen.
 
 UNTERSCHIEDE ZU WINDOWS
 
