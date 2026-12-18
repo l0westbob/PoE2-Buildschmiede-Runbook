@@ -5,6 +5,7 @@ ctypes and the Objective-C runtime, like the Linux backend reaches Xlib: nothing
 
 What this backend provides:
 - click-through: NSWindow.ignoresMouseEvents, switched while the pointer moves on and off the guide's buttons,
+- the keyboard stays with the game: Tk comes forward only for a window that asks for the keyboard,
 - global hotkeys: Carbon RegisterEventHotKey, which needs no accessibility permission,
 - keys for the game (/hideout, item copy): Quartz events, which need that permission,
 - controller buttons as hotkeys: GameController, read while the game is in front (macOS 11.3),
@@ -50,6 +51,7 @@ FRAMEWORKS = "/System/Library/Frameworks/{0}.framework/{0}"
 QUIT_ACTION = 3  # HUD_HOTKEYS id of "Overlay beenden"
 POLL_MS = 30  # how often the pointer is compared with the guide's buttons
 FOCUS_RETURN_DELAY = .15  # seconds a clicked button gets before the game has the keyboard again
+KEYBOARD_WAIT = 1.0  # seconds a window that asked for the keyboard gets to appear
 # kCGUtilityWindowLevel: where Tk itself keeps "-topmost" windows that have a title bar.
 OVERLAY_LEVEL = 19
 ACCESSORY = 1  # NSApplicationActivationPolicyAccessory
@@ -353,6 +355,7 @@ class EventTypeSpec(c.Structure):
 
 EVENT_HANDLER = c.CFUNCTYPE(c.c_int32, c.c_void_p, c.c_void_p, c.c_void_p)
 ACTION = c.CFUNCTYPE(None, c.c_void_p, c.c_void_p, c.c_void_p)  # -(void)selector:(id)sender
+ACTIVATION = c.CFUNCTYPE(None, c.c_void_p, c.c_void_p, c.c_bool)  # -(void)activateIgnoringOtherApps:(BOOL)flag
 
 
 def _bind(library, name, result, *args):
@@ -701,6 +704,53 @@ def leave_dock():
     tkinter.Tk.__init__ = init
 
 
+_forward = {}  # what keep_behind() put in place: the backend to ask, and the calls AppKit holds on to
+
+
+def keep_behind(overlay):
+    """Let Tk bring the guide in front of the game only where the guide asks for the keyboard.
+
+    Tk activates its application whenever one of its windows is mapped, with title bar or without, where
+    Windows and X11 leave the keyboard alone: the game would lose it each time the guide shows itself again,
+    as after a game panel closed. Tk's request now passes the backend, and every focus_force() reaches it:
+    that is how the guide's shared code says that a window wants the keyboard.
+    """
+    installed = bool(_forward)
+    _forward["overlay"] = overlay
+    if installed:
+        return
+    runtime = _runtime()
+    method = _bind(runtime, "class_getInstanceMethod", c.c_void_p, c.c_void_p, c.c_void_p)(
+        _class("NSApplication"), _selector("activateIgnoringOtherApps:"))
+    if not method:
+        logging.warning("macOS nennt den Aufruf nicht, mit dem Tk nach vorn kommt: das HUD kann dem Spiel "
+                        "beim Einblenden die Tastatur nehmen.")
+        _forward.clear()
+        return
+    original = ACTIVATION(_bind(runtime, "method_getImplementation", c.c_void_p, c.c_void_p)(method))
+
+    @ACTIVATION
+    def asked(application, selector, others):
+        # Called from inside Tk, where tkinter must not be entered.
+        try:
+            allowed = _forward["overlay"].may_come_forward()
+        except Exception:
+            allowed = True
+        if allowed:
+            original(application, selector, others)
+
+    _forward.update(asked=asked, original=original)
+    _bind(runtime, "method_setImplementation", c.c_void_p, c.c_void_p, c.c_void_p)(
+        method, c.cast(asked, c.c_void_p))
+    force = tkinter.Misc.focus_force
+
+    def focus_force(widget):
+        with _forward["overlay"].keyboard_asked(widget):
+            force(widget)
+
+    tkinter.Misc.focus_force = focus_force
+
+
 class ControllerReader:
     """Buttons held on the controllers macOS knows through GameController: Xbox, PlayStation and Switch Pro pads and
     those made for Apple devices. Steam Input probably translates only inside the game's own process (unchecked).
@@ -775,6 +825,10 @@ class MacOverlay:
         self.was_active = False
         self.previous_app = 0  # pid of the application that was in front before the guide
         self.focus_return = None  # (due time, visible windows before the click)
+        self.asking = 0  # above zero while the guide itself brings its application forward
+        self.keyboard_for = None  # (toplevel, deadline): a window whose focus_force() asked for the keyboard
+        self.forward_until = 0  # until then the guide comes forward by its own wish, not by a click
+        self.titled = frozenset()  # the windows with title bar that the last poll saw
         self.wheel_target = None
         self.status_item = None  # NSStatusItem: the guide's icon in the menu bar
         self.status_button = self.status_target = None
@@ -825,6 +879,7 @@ class MacOverlay:
         folder = Path(tempfile.gettempdir())  # per user on macOS
         self.lock_path = folder / f"poe2-companion-{os.getuid()}.lock"
         self.show_path = folder / f"poe2-companion-{os.getuid()}.show"
+        keep_behind(self)
 
     # Single instance ------------------------------------------------------------------
 
@@ -1425,11 +1480,8 @@ class MacOverlay:
         window, region = state["window"], state["region"]
         if not window.winfo_viewable() or not (native := self._nswindow(window)):
             return False
-        borderless = not send(native, "styleMask", result=c.c_ulong) & TITLED
-        if state["keyboard"] and borderless and not send(native, "canBecomeKeyWindow", result=c.c_bool):
-            # Without "noActivates" the search field and the notes can be typed into.
-            window.tk.call("::tk::unsupported::MacWindowStyle", "style", window._w, "simple")
-            send(native, "setHasShadow:", False, result=None, arguments=(c.c_bool,))
+        if state["keyboard"]:
+            self._let_type(window, native)
         on_button = bool(region) and pointer is not None and inside(
             pointer, (window.winfo_rootx(), window.winfo_rooty()), region)
         ignore = region is not None and not on_button
@@ -1441,14 +1493,24 @@ class MacOverlay:
             state["applied"] = native, ignore
         return on_button
 
+    @staticmethod
+    def _let_type(window, native):
+        """Let a window without title bar take the keyboard, which Tk keeps out of it."""
+        if (not send(native, "styleMask", result=c.c_ulong) & TITLED
+                and not send(native, "canBecomeKeyWindow", result=c.c_bool)):
+            # Without "noActivates" the search field and the notes can be typed into.
+            window.tk.call("::tk::unsupported::MacWindowStyle", "style", window._w, "simple")
+            send(native, "setHasShadow:", False, result=None, arguments=(c.c_bool,))
+
     def _float_windows(self):
         """Keep the guide's windows without title bar above other applications, like "-topmost" asks.
 
         Every window that floats, a dialog with title bar included, also follows onto the game's fullscreen space.
+        Returns how many of the guide's windows show, and those of them with title bar.
         """
         windows = send(_application(), "windows")
         kind = _class("TKWindow")
-        visible = 0
+        visible, titled = 0, set()
         for index in range(send(windows, "count", result=c.c_ulong)):
             native = send(windows, "objectAtIndex:", index, arguments=(c.c_ulong,))
             if (not send(native, "isKindOfClass:", kind, result=c.c_bool, arguments=(c.c_void_p,))
@@ -1456,18 +1518,20 @@ class MacOverlay:
                 continue
             visible += 1
             level = send(native, "level", result=c.c_long)
-            if not send(native, "styleMask", result=c.c_ulong) & TITLED and level < OVERLAY_LEVEL:
+            if send(native, "styleMask", result=c.c_ulong) & TITLED:
+                titled.add(native)
+            elif level < OVERLAY_LEVEL:
                 send(native, "setLevel:", level := OVERLAY_LEVEL, result=None, arguments=(c.c_long,))
             behaviour = send(native, "collectionBehavior", result=c.c_ulong)
             if level >= OVERLAY_LEVEL and behaviour != (everywhere := behaviour & ~OWN_SPACE | ALL_SPACES):
                 send(native, "setCollectionBehavior:", everywhere, result=None, arguments=(c.c_ulong,))
-        return visible
+        return visible, frozenset(titled)
 
     def _poll(self):
         self.poll_job = None
         try:
             with _pool():
-                visible = self._float_windows()
+                visible, titled = self._float_windows()
                 pointer, held = self.pointer(), self.mouse_button_held()
                 on_button = False
                 for path, state in list(self.windows.items()):
@@ -1476,6 +1540,7 @@ class MacOverlay:
                     elif self._sync_input(state, pointer, held):
                         on_button = True
                 self._return_focus(pointer, held, on_button, visible)
+                self._come_forward(titled)
                 self.visible_windows = visible
                 icon = self._status_frame()
                 self._serve_game_keys()
@@ -1506,7 +1571,8 @@ class MacOverlay:
             if pid and pid != os.getpid():
                 self.previous_app = pid
             self.focus_return = None
-        elif not self.was_active and on_button and self.previous_app:
+        elif (not self.was_active and on_button and self.previous_app
+              and time.monotonic() > self.forward_until):
             try:
                 target = self.tk.winfo_containing(*pointer)
             except KeyError:  # a widget tkinter did not create, such as a combobox list
@@ -1522,6 +1588,58 @@ class MacOverlay:
         if visible > windows_before or (key and key not in own):
             return  # the button opened a window that takes over
         self._activate(self.previous_app)
+
+    # Tk would bring the guide forward for every window it maps, see keep_behind(). The guide comes forward
+    # by a click on one of its windows, which AppKit sees to, and for the two kinds of window below.
+
+    def may_come_forward(self):
+        """Tk asks to activate the guide. Refused once the guide was behind another application, as behind
+        the game, unless the guide itself asks."""
+        return self.asking > 0 or not self.previous_app
+
+    @contextmanager
+    def keyboard_asked(self, widget):
+        """Around focus_force(): the widget's window wants the keyboard, and the guide may come forward for it."""
+        self.asking += 1
+        try:
+            yield
+        finally:
+            self.asking -= 1
+        deadline = time.monotonic() + KEYBOARD_WAIT
+        self.keyboard_for, self.forward_until = (widget.winfo_toplevel(), deadline), deadline
+        self.focus_return = None  # a clicked button that asks for the keyboard keeps it
+
+    def _come_forward(self, titled):
+        """Bring the guide forward for a window that needs it.
+
+        A window that asked for the keyboard: Tk ignores focus_force() in a window without title bar. And a
+        dialog with title bar that just appeared: it does not float, and would lie hidden behind the game.
+        The windows the guide handed over for click mode never count as such a dialog.
+        """
+        if not _forward:
+            return  # keep_behind() found nothing to hold on to: Tk still comes forward by itself
+        own = {state["applied"][0] for state in self.windows.values() if state["applied"]}
+        appeared, self.titled = titled - self.titled - own, titled
+        native = None
+        if self.keyboard_for:
+            window, deadline = self.keyboard_for
+            if not window.winfo_exists() or time.monotonic() > deadline:
+                self.keyboard_for = None
+            elif window.winfo_viewable() and (native := self._nswindow(window)):
+                self.keyboard_for = None
+                self._let_type(window, native)
+        if not appeared and not native:
+            return
+        application = _application()
+        if not send(application, "isActive", result=c.c_bool):
+            self.forward_until = time.monotonic() + KEYBOARD_WAIT
+            self.asking += 1
+            try:
+                send(application, "activateIgnoringOtherApps:", True, result=None, arguments=(c.c_bool,))
+            finally:
+                self.asking -= 1
+        if native and send(application, "keyWindow") != native:
+            send(native, "makeKeyAndOrderFront:", None, result=None, arguments=(c.c_void_p,))
 
     @staticmethod
     def _own_front():
